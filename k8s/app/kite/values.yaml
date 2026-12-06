@@ -1,0 +1,65 @@
+# Kite chart values
+replicaCount: 1
+
+image:
+  repository: ghcr.io/kite-org/kite
+  pullPolicy: IfNotPresent
+
+# 用于生成 OAuth 回调等外部 URL
+host: https://kite.demo.internal
+
+# 加密集群凭据的密钥，生产环境必须替换
+encryptKey: "kite-lab-encrypt-key-change-me"
+
+# 匿名访问 = 跳过登录界面，所有访问者都是 full-admin，内网实验也不要开
+anonymousUserEnabled: false
+
+# 内置超级管理员：首次启动创建，重启时同步密码（对应配置项在 UI 中变为只读）
+config:
+  enabled: true
+  superUser:
+    username: admin
+    password: admin123
+
+# 单人使用、并发很低：给最低保障，限制峰值防占满节点
+resources:
+  requests:
+    cpu: 20m
+    memory: 64Mi
+  limits:
+    cpu: 500m
+    memory: 512Mi
+
+# sqlite 配 RWO PVC 时必须 Recreate，否则滚动更新会抢挂载
+deploymentStrategy:
+  type: Recreate
+
+db:
+  type: sqlite
+  sqlite:
+    persistence:
+      pvc:
+        enabled: true
+        # storageClass: ""          # 留空即使用集群默认 StorageClass
+        size: 1Gi
+    mountPath: /data
+    filename: kite.db
+
+# 复用已有 Envoy Gateway（infra-gateway/gw），HTTPRoute 由 chart 生成
+gateway:
+  enabled: true
+  className: eg
+  create: false
+  name: gw
+  namespace: infra-gateway
+  httpRoutes:
+    - name: kite
+      hostnames:
+        - kite.demo.internal
+      rules:
+        - matches:
+            - path:
+                type: PathPrefix
+                value: /
+          timeouts:
+            request: "120s"

@@ -1,0 +1,9 @@
+# 由 ansible 管理
+# containerd 2.1+ CRI 默认改用 transfer service 拉镜像, 回退到 docker pull 模式
+[plugins.'io.containerd.cri.v1.images']
+  use_local_image_pull = true
+  image_pull_progress_timeout = '5m'
+
+[debug]
+  address = '/run/k3s/containerd/debug.sock'
+  level = 'debug'

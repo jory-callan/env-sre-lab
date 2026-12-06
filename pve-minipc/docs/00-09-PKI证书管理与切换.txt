@@ -1,0 +1,207 @@
+PKI 证书体系：使用、切换、验证与排障
+最后更新 2026-12-06
+说明: 覆盖 pve-minipc 内网 PKI 的日常使用、轮换/切换流程、验证方法与常见问题。
+      证书材料目录 = provisioning/pki; 集群内签发配置 = gitops-infra/applications/<env>/cert-manager/manifests。
+      命令前缀 [Mac] = 本机执行   [shared] = KUBECONFIG=~/.kube/shared.yaml 执行
+                                      [env]  = KUBECONFIG=~/.kube/<env>.yaml 执行
+
+================================================================
+0. 前置约定
+================================================================
+- 只有一个共用 root-ca，所有环境都从它派生，客户端只需信任这一个根。
+- 三层链: root-ca(离线,100y) -> ca-<env>(10y, cert-manager 自动续) -> leaf(1y, 自动续)。
+- root 私钥只在 provisioning/pki 和 root-ca-secret 里，实验环境为明文入 git，禁止用于生产。
+- 中间 CA 不是静态 Secret，而是 cert-manager 的 Certificate(isCA:true) 对象，由 root-ca 签发。
+- 叶子由 internal-ca 签发；internal-ca 指向 ca-<env>-secret。
+- ArgoCD 只部署在 shared，纳管所有集群；查 Application 状态必须用 shared 的 kubeconfig。
+- 同步顺序 (sync-wave):
+    wave 0  root-ca-secret + ClusterIssuer root-ca
+    wave 1  Certificate ca-<env>  (生成 ca-<env>-secret)
+    wave 2  ClusterIssuer internal-ca
+    wave 3  Certificate leaf (*.shared.internal / *.prod.internal)
+
+================================================================
+1. 目录与文件
+================================================================
+provisioning/pki/
+  root-ca.crt / root-ca.key   共用根 CA（客户端唯一需要信任的文件）
+  10-trust-root-ca-linux.sh   Linux 装根 CA 到系统信任库（需 sudo）
+  11-trust-root-ca-macos.sh   macOS 装根 CA 到 System keychain（需 sudo）
+  12-trust-root-ca-windows.ps1 Windows 装根 CA 到 LocalMachine\Root（需管理员）
+  01-export-certs.sh          从各集群导出实际生效证书，覆盖本地副本
+  02-check-expiry.sh          检查本地证书到期时间，WARN_DAYS 可调
+
+gitops-infra/applications/<env>/cert-manager/manifests/
+  root-ca-secret.yaml        共用 root 材料（各集群必须完全一致）
+  root-ca-issuer.yaml        ClusterIssuer root-ca（只签中间 CA）
+  ca-<env>-cert.yaml         Certificate ca-<env>（isCA, 10y, 自动续）
+  internal-ca-issuer.yaml    ClusterIssuer internal-ca（签叶子）
+  leaf-<env>.internal.yaml   Certificate 叶子（1y, 自动续）
+
+注意: provisioning/pki/README.md 里提到的 gen-rdp-cert.sh、install-rdp-cert.ps1 目前不在该目录，
+      使用 RDP 流程前需先补齐这两个脚本；README 里写的 trust-root-ca-*.sh 实际文件名带 10/11/12- 前缀。
+
+================================================================
+2. 日常使用
+================================================================
+2.1 客户端信任根 CA（每台客户端一次）  [Mac / Linux / Windows]
+    bash provisioning/pki/10-trust-root-ca-linux.sh
+    bash provisioning/pki/11-trust-root-ca-macos.sh
+    powershell -File provisioning\pki\12-trust-root-ca-windows.ps1   # 管理员
+
+2.2 查看当前生效证书  [env]
+    kubectl --kubeconfig ~/.kube/<env>.yaml -n cert-manager get certificate \
+      -o 'custom-columns=NAME:.metadata.name,READY:.status.conditions[0].type,NOTAFTER:.status.notAfter'
+    说明: zsh 下方括号必须整体加引号，否则报 "no matches found"。
+
+2.3 导出到本地离线副本  [Mac]
+    bash provisioning/pki/01-export-certs.sh
+    # 逐个集群读取 root-ca-secret / ca-<env>-secret / <env>-wildcard-tls 写入本目录
+
+2.4 检查到期  [Mac]
+    bash provisioning/pki/02-check-expiry.sh
+    WARN_DAYS=180 bash provisioning/pki/02-check-expiry.sh   # 放宽阈值
+
+2.5 RDP 使用本 CA 签发（脚本补齐后）
+    1) 生成叶子，SAN 必须包含实际连接使用的主机名/IP:
+         bash provisioning/pki/gen-rdp-cert.sh vm-win01 shared \
+             DNS:vm-win01.shared.internal DNS:vm-win01 IP:192.168.5.101
+    2) 把 root-ca.crt、ca-shared.crt、rdp/vm-win01.pfx 拷到目标 Windows，管理员运行:
+         powershell -File install-rdp-cert.ps1 -PfxPath .\vm-win01.pfx -EnvName shared
+    3) 客户端只需信任 root-ca.crt，连接时使用 SAN 里的名字/IP。
+    关键: RDP 证书同样由 ca-<env> 签发，绝不直接由 root 签发。
+
+================================================================
+3. 切换 / 轮换场景
+================================================================
+3.1 中间 CA 自动续期（无需操作）
+    中间 CA 为 10 年、renewBefore 1 年，cert-manager 到期前自动换新。
+    叶子 1 年一换，旧中间 CA 仍有效到原 10 年，故不会有信任断档。
+    前提: 叶子有效期 <= 中间 CA 的 renewBefore。
+
+3.2 手动强制轮换中间 CA  [env]
+    kubectl --kubeconfig ~/.kube/<env>.yaml -n cert-manager delete secret ca-<env>-secret
+    cert-manager 会立即用 root-ca 重新签发。
+    注意: 换中间 CA 后，已有叶子不会自动重签，见 3.3。
+
+3.3 中间 CA 变更后必须重签叶子  [env]  ★关键
+    kubectl --kubeconfig ~/.kube/<env>.yaml -n infra-gateway delete secret <env>-wildcard-tls
+    等待约 10-20 秒，cert-manager 用新中间 CA 重签叶子。
+    验证切换成功: 叶子的 authorityKeyIdentifier == 新中间 CA 的 subjectKeyIdentifier (见 4.3)。
+    原因: 同名替换 ca-<env>-secret 不会触发叶子重签，旧叶子仍挂旧中间 CA。
+
+3.4 更换共用 root CA（信任根轮换）
+    影响面最大，所有客户端都必须换根，步骤固定:
+    1) 离线生成新 root-ca 材料，替换 provisioning/pki/root-ca.{crt,key}。
+    2) 更新各集群 root-ca-secret（同一份材料，必须完全一致）。
+    3) 删除各集群 ca-<env>-secret，触发中间 CA 用新 root 重签。
+    4) 删除各集群叶子 Secret，触发叶子用新中间 CA 重签。
+    5) 客户端重新安装新 root-ca.crt（旧根可保留一段时间做过渡）。
+    6) 验证全链路 (第 4 节)。
+    过渡建议: 先让客户端同时信任新旧根，再逐集群切换，避免一次性断信任。
+
+3.5 吊销
+    - 单张叶子泄露: 目前无 CRL/OCSP 通道，最直接是删除该 leaf Secret 重签；
+      对外暴露的证书需同时轮换私钥（rotationPolicy: Always 已保证新私钥）。
+    - 整个环境失守: 删除/替换该环境 ca-<env>-secret，并重签其叶子。
+    - 整条链失守: 从所有客户端信任库删除 root-ca.crt。
+
+================================================================
+4. 验证
+================================================================
+4.1 ArgoCD 同步状态  [shared]
+    kubectl --kubeconfig ~/.kube/shared.yaml -n infra-argocd get application \
+      <env>-cert-manager -o custom-columns=NAME:.metadata.name,SYNC:.status.sync.status,HEALTH:.status.health.status
+    通过标准: Synced / Healthy。
+
+4.2 中间 CA 与叶子就绪  [env]
+    kubectl --kubeconfig ~/.kube/<env>.yaml -n cert-manager get certificate ca-<env>
+    kubectl --kubeconfig ~/.kube/<env>.yaml -n infra-gateway get certificate <env>.internal
+    READY 必须为 Ready；NOTAFTER 应分别为约 10 年后 / 1 年后。
+
+4.3 归属判定（叶子到底挂在哪张中间 CA）  [env]
+    kubectl --kubeconfig ~/.kube/<env>.yaml -n infra-gateway get secret <env>-wildcard-tls \
+      -o jsonpath='{.data.tls\.crt}' | base64 -d > /tmp/leaf.crt
+    kubectl --kubeconfig ~/.kube/<env>.yaml -n cert-manager get secret ca-<env>-secret \
+      -o jsonpath='{.data.tls\.crt}' | base64 -d > /tmp/ca.crt
+    openssl x509 -in /tmp/leaf.crt -noout -ext authorityKeyIdentifier
+    openssl x509 -in /tmp/ca.crt   -noout -ext subjectKeyIdentifier
+    两者一致 = 叶子由当前中间 CA 签发。
+
+4.4 全链验证（以本地 root-ca.crt 为唯一信任根）  [Mac]
+    openssl verify -CAfile provisioning/pki/root-ca.crt /tmp/ca.crt          # 中间 CA 由 root 签发
+    awk 'BEGIN{n=0} /BEGIN CERT/{n++} {print > ("/tmp/lp"n".crt")}' /tmp/leaf.crt
+    openssl verify -CAfile provisioning/pki/root-ca.crt -untrusted /tmp/lp2.crt /tmp/lp1.crt
+    通过标准: 均输出 OK。叶子 Secret 的 tls.crt 应包含 2 张证书（叶子 + 中间 CA）。
+
+4.5 服务端实际下发的链  [Mac]
+    openssl s_client -connect <域名或IP>:443 -servername <域名> -showcerts </dev/null 2>/dev/null \
+      | grep -c 'BEGIN CERTIFICATE'
+    应 >= 2，代表服务端带上了中间 CA；客户端只信任 root 也能验通。
+
+================================================================
+5. 常见问题与排查
+================================================================
+5.1 ArgoCD Application 全部 Unknown
+    现象: SYNC=Unknown、HEALTH=Healthy，清单没改也这样。
+    排查:
+      kubectl --kubeconfig ~/.kube/shared.yaml -n infra-argocd get application <app> \
+        -o jsonpath='{range .status.conditions[*]}{.type}: {.message}{"\n"}{end}'
+    若为 ComparisonError 且含 "dial tcp 192.168.5.103:20000: no route to host":
+      是内网 zot OCI 仓库没起，不是 GitOps 配置错。
+    处理: 启动 zot -> curl http://192.168.5.103:20000/v2/ 返回 200 ->
+          给应用打 argocd.argoproj.io/refresh=hard -> 恢复。
+
+5.2 改了中间 CA，但叶子仍显示旧链
+    原因: 同名覆盖 ca-<env>-secret 不会重签叶子。
+    处理: 删除 <env>-wildcard-tls Secret 触发重签；用 4.3 的 AKI/SKI 确认。
+
+5.3 Certificate 一直不 Ready
+    排查:
+      kubectl --kubeconfig ~/.kube/<env>.yaml -n cert-manager describe certificate ca-<env>
+      kubectl --kubeconfig ~/.kube/<env>.yaml -n cert-manager get clusterissuer root-ca -o yaml
+    常见原因: root-ca-secret 缺失/不一致；root-ca ClusterIssuer 未 Ready；
+              internal-ca 指向的 Secret 还没生成（wave 顺序未到，等或 hard refresh）。
+
+5.4 客户端仍然告警
+    依次确认:
+      a) 客户端是否安装了 root-ca.crt（10/11/12 脚本）。
+      b) 访问地址是否在证书 SAN 内（IP/DNS 必须与实际输入一致）。
+      c) 服务端是否下发了中间 CA（4.5）。
+      d) RDP: 注册表 SSLCertificateSHA1Hash 是否指向该证书指纹；私钥 ACL 是否含 NETWORK SERVICE。
+
+5.5 各集群 root 不一致
+    现象: 某集群签出的证书在别的环境客户端不认。
+    检查: diff applications/shared/cert-manager/manifests/root-ca-secret.yaml \
+                 applications/<env>/cert-manager/manifests/root-ca-secret.yaml
+    必须字节一致；不一致则统一为同一份。
+
+5.6 命令报 "no matches found"
+    zsh 下 kubectl -o 里的方括号（如 conditions[0]）会被当 glob。
+    处理: 把整个 custom-columns 值加单引号。
+
+5.7 中间 CA 的 pathlen 约束
+    cert-manager Certificate CR 无法设置 pathLenConstraint，自动签发的中间 CA 没有 pathlen:0。
+    属已知取舍（用自动续期换约束收紧）；实验室可接受，生产如需该约束须改回离线签发。
+
+================================================================
+6. 当前状态快照（2026-12-06）
+================================================================
+- 共用 root-ca: CN=pve-minipc Root CA, 到期 2126-11（100y）
+- shared: ca-shared Ready, 到期 2036-12-03; 叶子 *.shared.internal 到期 2027-12-06
+- prod:   ca-prod   Ready, 到期 2036-12-03; 叶子 *.prod.internal   到期 2027-12-06
+- 已完成中间 CA 从静态 Secret 迁移到 cert-manager Certificate（commit cc8b58c），
+  并按新中间 CA 重签过一次叶子，AKI==SKI、全链 openssl verify 通过。
+
+================================================================
+7. 命令速查
+================================================================
+  查 ca 证书        kubectl --kubeconfig ~/.kube/<env>.yaml -n cert-manager get certificate ca-<env>
+  强制续中间 CA     kubectl --kubeconfig ~/.kube/<env>.yaml -n cert-manager delete secret ca-<env>-secret
+  强制重签叶子      kubectl --kubeconfig ~/.kube/<env>.yaml -n infra-gateway delete secret <env>-wildcard-tls
+  硬刷新 ArgoCD     kubectl --kubeconfig ~/.kube/shared.yaml -n infra-argocd annotate application \
+                      <env>-cert-manager argocd.argoproj.io/refresh=hard --overwrite
+  验根->中间        openssl verify -CAfile provisioning/pki/root-ca.crt /tmp/ca.crt
+  验全链            openssl verify -CAfile provisioning/pki/root-ca.crt -untrusted /tmp/lp2.crt /tmp/lp1.crt
+  查到期            bash provisioning/pki/02-check-expiry.sh
+  导出副本          bash provisioning/pki/01-export-certs.sh

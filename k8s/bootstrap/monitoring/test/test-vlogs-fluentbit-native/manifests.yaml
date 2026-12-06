@@ -1,0 +1,187 @@
+# ── 采集链路 D：Fluent Bit native HTTP(jsonline) → VLSingle ──
+# 不使用 OTLP 输出插件，直接用 Fluent Bit 的 http output 写 VL 原生
+# /insert/jsonline 接口；只采集 K8s 容器日志，缓冲 emptyDir，删命名空间即清理。
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: test-vlogs-fluentbit-native
+---
+apiVersion: operator.victoriametrics.com/v1
+kind: VLSingle
+metadata:
+  name: test-vlsingle
+  namespace: test-vlogs-fluentbit-native
+spec:
+  image:
+    tag: v1.53.0
+  retentionPeriod: 1d
+  replicaCount: 1
+  resources:
+    requests:
+      cpu: 20m
+      memory: 128Mi
+  storage:
+    accessModes:
+      - ReadWriteOnce
+    resources:
+      requests:
+        storage: 2Gi
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: test-fluent-bit
+  namespace: test-vlogs-fluentbit-native
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: test-fluent-bit-native
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "namespaces", "nodes"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: test-fluent-bit-native
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: test-fluent-bit-native
+subjects:
+  - kind: ServiceAccount
+    name: test-fluent-bit
+    namespace: test-vlogs-fluentbit-native
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: test-fluent-bit
+  namespace: test-vlogs-fluentbit-native
+data:
+  fluent-bit.conf: |
+    [SERVICE]
+        Daemon Off
+        Flush 1
+        Grace 5
+        Log_Level info
+        HTTP_Server Off
+        Storage.Path /var/lib/fluent-bit
+        Storage.Sync normal
+        Storage.Backlog.Mem_Limit 5M
+
+    [INPUT]
+        Name tail
+        Path /var/log/containers/*.log
+        multiline.parser docker, cri
+        Tag kube.*
+        DB /var/lib/fluent-bit/kube.db
+        DB.Sync normal
+        Storage.Type filesystem
+        Mem_Buf_Limit 10MB
+        Buffer_Chunk_Size 64k
+        Buffer_Max_Size 2M
+        Skip_Long_Lines On
+        Read_from_Head Off
+
+    [FILTER]
+        Name kubernetes
+        Match kube.*
+        Merge_Log On
+        Keep_Log On
+        K8S-Logging.Parser On
+        K8S-Logging.Exclude On
+        Labels On
+
+    [FILTER]
+        Name modify
+        Match kube.*
+        Add log_source container
+
+    # VictoriaLogs 原生 JSON line 入口（非 OTLP）
+    # _msg_field=log：CRI 日志正文；_time_field=time：tail 解析出的时间戳
+    # _stream_fields：用 Pod 三元组作为 VL stream 区分维度
+    [OUTPUT]
+        Name http
+        Match *
+        Host vlsingle-test-vlsingle.test-vlogs-fluentbit-native.svc.cluster.local
+        Port 9428
+        URI /insert/jsonline?_stream_fields=kubernetes.pod_name,kubernetes.namespace_name,kubernetes.container_name&_msg_field=log&_time_field=time
+        Format json_lines
+        Json_Date_Key time
+        Json_Date_Format iso8601
+        Compress gzip
+        Retry_Limit 3
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: test-fluent-bit
+  namespace: test-vlogs-fluentbit-native
+spec:
+  selector:
+    matchLabels:
+      app: test-fluent-bit-native
+  template:
+    metadata:
+      labels:
+        app: test-fluent-bit-native
+    spec:
+      serviceAccountName: test-fluent-bit
+      tolerations:
+        - operator: Exists
+      containers:
+        - name: fluent-bit
+          image: docker.io/fluent/fluent-bit:5.1.5
+          imagePullPolicy: IfNotPresent
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 128Mi
+          volumeMounts:
+            - name: config
+              mountPath: /fluent-bit/etc/fluent-bit.conf
+              subPath: fluent-bit.conf
+            - name: varlog
+              mountPath: /var/log
+              readOnly: true
+            - name: buffer
+              mountPath: /var/lib/fluent-bit
+      volumes:
+        - name: config
+          configMap:
+            name: test-fluent-bit
+        - name: varlog
+          hostPath:
+            path: /var/log
+            type: Directory
+        - name: buffer
+          emptyDir: {}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: test-vlsingle
+  namespace: test-vlogs-fluentbit-native
+spec:
+  hostnames:
+    - test-vlogs-fluentbit-native.demo.internal
+  parentRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: gw
+      namespace: infra-gateway
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - kind: Service
+          name: vlsingle-test-vlsingle
+          port: 9428

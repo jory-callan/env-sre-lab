@@ -1,0 +1,37 @@
+# =============================================================================
+# storage.yml - PVE local 存储启用 snippets content type
+# 用法: cd pve-minipc/ansible/pve && ansible-playbook -i inventory.ini storage.yml
+# 幂等: 重跑安全; snippets 已在 content 中则无变化
+# 用途: template/first.sh 首启 cloud-init 用 local:snippets/xxx 注入 user-data
+# =============================================================================
+- name: Enable snippets content type on local storage
+  hosts: pve
+  gather_facts: false
+  become: true
+
+  tasks:
+    - name: Read current local content line
+      shell: |
+        awk '/^dir: local$/{f=1} f && /^[[:space:]]*content[[:space:]]/{print; exit}' /etc/pve/storage.cfg
+      changed_when: false
+      register: local_content
+
+    # 只匹配以 iso 开头的 content 行(local),不动 local-lvm 的 rootdir,images
+    - name: Add snippets to local storage content
+      replace:
+        path: /etc/pve/storage.cfg
+        regexp: '^([ \t]+content[ \t]+)(iso[^#\n]*?)(,snippets)?[ \t]*$'
+        replace: '\1\2,snippets'
+        backup: true
+      register: storage_change
+
+    - name: Verify snippets enabled on local
+      shell: |
+        awk '/^dir: local$/{f=1} f && /^[[:space:]]*content[[:space:]]/{print; exit}' /etc/pve/storage.cfg | grep -qw snippets
+      changed_when: false
+      register: verify_snippets
+      failed_when: verify_snippets.rc != 0
+
+    - name: Report result
+      debug:
+        msg: "{{ local_content.stdout | trim }} -> {{ 'changed' if storage_change.changed else 'already enabled' }}; snippets verified"

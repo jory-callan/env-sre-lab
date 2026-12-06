@@ -1,0 +1,36 @@
+# MySQL 外部访问 Service
+# NodePort: 30005 → 3306
+apiVersion: v1
+kind: Service
+metadata:
+  name: mysql
+  namespace: mysql
+  labels:
+    app: mysql
+spec:
+  type: NodePort
+  ports:
+    - name: mysql
+      port: 3306
+      targetPort: 3306
+      nodePort: 30204
+      protocol: TCP
+  selector:
+    app: mysql
+---
+# Headless Service（用于 StatefulSet 的 Pod 发现）
+apiVersion: v1
+kind: Service
+metadata:
+  name: mysql-headless
+  namespace: mysql
+  labels:
+    app: mysql
+spec:
+  clusterIP: None
+  ports:
+    - name: mysql
+      port: 3306
+      targetPort: 3306
+  selector:
+    app: mysql

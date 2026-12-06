@@ -1,0 +1,84 @@
+#!/bin/sh
+# suggest location: /etc/uci-defaults/99-mydefaults-open
+# ssh root@192.168.5.1 'sh -s && reboot' < ./99-mydefaults-open
+
+# ---------- LAN ----------
+uci set network.lan.ipaddr='192.168.5.1'
+uci set network.lan.netmask='255.255.255.0'
+
+# ---------- 主机名 ----------
+uci set system.@system[0].hostname='HC5962'
+
+# ---------- 时区 / NTP ----------
+uci set system.@system[0].timezone='CST-8'
+uci set system.@system[0].zonename='Asia/Shanghai'
+uci -q delete system.ntp.server
+uci add_list system.ntp.server='ntp.aliyun.com'
+uci add_list system.ntp.server='ntp.tencent.com'
+uci add_list system.ntp.server='time.cloudflare.com'
+
+# ---------- DHCP 地址池：192.168.5.100 - 199 ----------
+uci set dhcp.lan.start='100'
+uci set dhcp.lan.limit='100'
+uci set dhcp.lan.leasetime='12h'
+uci set dhcp.@dnsmasq[0].sequential_ip='1'   # 按请求顺序分配（默认是按 MAC 哈希，看起来像乱序）
+
+# ---------- SSH ----------
+uci set dropbear.@dropbear[0].enable='1'
+uci set dropbear.@dropbear[0].PasswordAuth='on'
+uci set dropbear.@dropbear[0].RootPasswordAuth='on'
+uci set dropbear.@dropbear[0].Interface='lan'
+uci set dropbear.@dropbear[0].Port='22'
+
+# # ---------- 2.4G（开放，无密码）----------
+# [ "$(uci -q get wireless.default_radio0)" = "wifi-iface" ] || {
+# 	uci set wireless.default_radio0='wifi-iface'
+# 	uci set wireless.default_radio0.device='radio0'
+# 	uci set wireless.default_radio0.network='lan'
+# 	uci set wireless.default_radio0.mode='ap'
+# }
+# uci set wireless.radio0.country='CN'
+# uci set wireless.radio0.disabled='0'
+# uci set wireless.default_radio0.ssid='HIWIFI-2.4G'
+# uci set wireless.default_radio0.encryption='none'
+# uci -q delete wireless.default_radio0.key
+# uci set wireless.default_radio0.isolate='1'   # 仅隔离客户端互访，访问网关 192.168.5.1 不受影响
+
+# # ---------- 5G（开放，无密码）----------
+# [ "$(uci -q get wireless.default_radio1)" = "wifi-iface" ] || {
+# 	uci set wireless.default_radio1='wifi-iface'
+# 	uci set wireless.default_radio1.device='radio1'
+# 	uci set wireless.default_radio1.network='lan'
+# 	uci set wireless.default_radio1.mode='ap'
+# }
+# uci set wireless.radio1.country='CN'
+# uci set wireless.radio1.disabled='0'
+# uci set wireless.radio1.channel='149'
+# uci set wireless.radio1.htmode='VHT80'
+# uci set wireless.default_radio1.ssid='HIWIFI-5G'
+# uci set wireless.default_radio1.encryption='none'
+# uci -q delete wireless.default_radio1.key
+# uci set wireless.default_radio1.isolate='1'   # 仅隔离客户端互访，访问网关 192.168.5.1 不受影响
+
+# ---------- dnsmasq 静态解析 ----------
+uci -q delete dhcp.@dnsmasq[0].address
+uci add_list dhcp.@dnsmasq[0].address='/demo.internal/192.168.5.250'
+uci add_list dhcp.@dnsmasq[0].address='/shared.internal/192.168.5.251'
+uci add_list dhcp.@dnsmasq[0].address='/dev.internal/192.168.5.252'
+uci add_list dhcp.@dnsmasq[0].address='/staging.internal/192.168.5.253'
+uci add_list dhcp.@dnsmasq[0].address='/prod.internal/192.168.5.254'
+uci add_list dhcp.@dnsmasq[0].address='/router.internal/192.168.5.1'
+
+# ---------- 静态租约（默认注释，需要时取消注释并填 MAC）----------
+# uci add dhcp host
+# uci set dhcp.@host[-1].name='demo'
+# uci set dhcp.@host[-1].ip='192.168.5.250'
+# uci set dhcp.@host[-1].mac='AA:BB:CC:DD:EE:FF'
+
+uci commit
+
+# ---------- root 密码 ----------
+ROOT_PW_HASH='$1$HC5962$APzEu.GjNcb0Kz9qUQF4x0'   # 明文: password
+sed -i 's|^root:[^:]*:|root:'"$ROOT_PW_HASH"':|' /etc/shadow
+
+exit 0

@@ -1,0 +1,186 @@
+pve-minipc 环境 - PVE Ubuntu 模板制作手册
+最后更新 2026-12-01
+说明: 一个脚本一个场景
+      first.sh  : 官方 qcow2 -> 首个模板 (无 GUI)
+      update.sh : 现有模板 -> 新版本模板 (full clone)
+      baseline.sh 是唯一系统改动入口, 分 baseline 与 cleanup 两个阶段
+      命令前缀 [Mac] 本机执行  [PVE] PVE 宿主机执行  [VM] 模板 VM 内执行
+
+================================================================
+1. 目录与文件
+================================================================
+
+pve-minipc/template/
+  first.sh                         [PVE] qcow2 无 GUI 建首个模板
+  update.sh                        [PVE] 从现有模板 full clone 出新版本模板
+  lib.sh                           [PVE] first/update 共用: 等 QGA/投递/guest exec/转模板
+  files/baseline.sh                [VM]  唯一系统改动入口: baseline + cleanup
+  files/99-template-cloud-init.cfg [VM]  cloud-init 固化: 禁升级 + 禁重写 apt 源
+
+全部在 PVE 本机执行; VM 内动作走 qm guest exec, 不需要 SSH/sshpass
+
+================================================================
+2. 两种场景
+================================================================
+
+first  : 没有模板时, 直接从官方 cloud qcow2 起一台 VM 制作模板
+         cloud image 已含系统, 首次开机由 cloud-init 完成密码/IP/装 qga
+         不需要 GUI 安装
+
+update : 已有模板时, 完整克隆一份, 重新跑最新 baseline, 产出新版本模板
+         克隆自带 qemu-guest-agent, 无需首启自举
+
+================================================================
+3. 用法
+================================================================
+
+[PVE] 先同步脚本
+  scp -r pve-minipc/template root@192.168.5.2:/root/template-mk
+
+[PVE] 首个模板
+  cd /root/template-mk
+  ./first.sh -i 902 -n tpl-ubuntu-2404 -m "初始模板"
+
+[PVE] 派生新版本
+  ./update.sh -i 903 -f 902 -n tpl-ubuntu-2404-v2 -m "更新基线"
+
+参数:
+  -i  新 VMID (必须未占用)
+  -n  模板名
+  -f  update 必填, 基础模板 ID
+  -m  备注, 追加写入 /root/version.txt
+
+流程:
+  first  : qm create + importdisk + 60G + virtio-scsi-single(iothread,discard) + cloud-init
+           写 snippets 用户数据(装 qemu-guest-agent, aliyun 源) -> 启动
+           等 QGA -> cloud-init status --wait -> baseline -> cleanup
+           -> qm shutdown -> qm template
+  update : qm clone -f --full 1 + ciupgrade=0 -> 启动
+           等 QGA (克隆自带) -> cloud-init status --wait -> baseline -> cleanup
+           -> qm shutdown -> qm template
+
+VM 内文件投递: baseline.sh + 99-template-cloud-init.cfg 打包 base64 送进
+                /tmp/tmpl, 不在 VM 落盘; note/meta 单独写入 /tmp/tmpl
+
+================================================================
+4. baseline.sh 结构
+================================================================
+
+  bash baseline.sh            系统基线, 幂等, 可在任意节点重复执行
+  bash baseline.sh cleanup    清理运行时身份, 只在建模板前使用
+
+baseline 阶段:
+  01 apt 源切 mirrors.aliyun.com (deb822 / sources.list 均支持)
+  02 基础软件包 (含 qemu-guest-agent, linux-modules-extra, 运维工具)
+  03 root / user1 密码 + sshd 允许密码登录
+  04 关闭 swap
+  05 关闭 ufw
+  06 时区 Asia/Shanghai + chrony
+  07 内核模块 + sysctl
+  08 limits
+  09 journald 限额
+  10 bash 环境
+  11 qemu-guest-agent 服务
+  12 /etc/cloud/cloud.cfg.d/99-template-cloud-init.cfg (若已投递)
+  13 /root/version.txt 追加版本 (若已投递 note/meta)
+  14 清理 apt 缓存
+
+cleanup 阶段 (显式调用, 禁止在活节点执行):
+  cloud-init clean --logs --seed
+  machine-id / dbus machine-id / ssh host key / netplan / bash history
+  journal / 日志轮转文件 / wtmp btmp auth.log / apt 缓存 / apt lists
+  /tmp /var/tmp
+
+================================================================
+5. 必须固化 (少一项都会在克隆后出问题)
+================================================================
+
+5.1 禁 cloud-init 升级
+  PVE: qm set <id> --ciupgrade 0
+  VM : 99-template-cloud-init.cfg -> package_upgrade: false
+  不做的后果: 每个克隆首启跑 apt dist-upgrade, 占锁数分钟, 违背不可变
+
+5.2 禁 cloud-init 重写 apt 源
+  VM : 99-template-cloud-init.cfg -> apt_preserve_sources_list: true
+  原因: cc_apt_configure 频率 PER_INSTANCE; cleanup 执行 cloud-init clean --seed
+        后每个克隆算新实例, 首启按 sources.list.ubuntu.deb822.tmpl 重写
+        ubuntu.sources, 把 aliyun 源覆盖回 archive.ubuntu.com
+  不做的后果: 新节点首次 apt 极慢 (实测官方源约 12 分钟, aliyun 53 秒)
+
+5.3 清理运行时身份 (baseline.sh cleanup)
+  cloud-init 状态 / machine-id / ssh host key / netplan
+  不清的后果: 所有克隆 machine-id 相同、ssh host key 相同、网络配置冲突
+
+5.4 允许 SSH 密码登录
+  VM : /etc/ssh/sshd_config.d/00-template.conf
+       PermitRootLogin yes / PasswordAuthentication yes / PubkeyAuthentication yes
+  baseline 会删除 cloud image 自带的 60-cloudimg-settings.conf
+       (内容 PasswordAuthentication no)
+  原因: sshd 同名参数先生效, Include 按文件名升序加载, 60- 在 99- 之前
+        所以管理文件必须用 00- 前缀, 且删掉 60- 文件
+  另: 99-template-cloud-init.cfg 增加 ssh_pwauth: true, 防止克隆首启再写回 no
+  不做的后果: SSH 报 Permission denied (publickey), 密码登录被拒绝
+
+================================================================
+6. 验证
+================================================================
+
+脚本结束时打印:
+  qm config <id> | grep -E 'name|template|ciupgrade|scsihw|scsi0'
+  template: 1; ciupgrade: 0; scsihw: virtio-scsi-single; scsi0: 60G (iothread/discard)
+
+建议人工补验 (真实克隆一次, 验证完销毁):
+  qm clone <模板id> 950 --name ci-check --full 1
+  qm start 950
+  hostname
+  grep '^URIs' /etc/apt/sources.list.d/ubuntu.sources
+  cloud-init status
+  cat /root/version.txt
+  qm stop 950; qm destroy 950 --purge
+
+================================================================
+7. 踩坑
+================================================================
+
+  默认 lsi 控制器 -> Ubuntu cloud image 无驱动, VM CPU 0% 无网络; 改 virtio-scsi-single
+  qm importdisk 后 qm set --scsi0 size 不生效; 必须 qm resize <id> scsi0 60G
+  cloud image 默认 PasswordAuthentication no; 必须删 60-cloudimg-settings.conf
+    并把管理文件写成 00-template.conf (sshd 同名参数先生效, 最小文件名优先)
+    写 99- 不生效, 会被 60- 覆盖
+  ciupgrade=0 只关升级, 不阻止 cloud-init 重写 apt 源, 两件事必须分别处理
+  模板清理删 /var/lib/apt/lists/* 会让首次 apt update 全量下索引
+  cloud-init clean --seed 后重启, SSH host key 会变, known_hosts 需清理
+  local 存储必须启用 snippets 内容类型, 否则 cicustom 不可用
+  update 必须 full clone, 禁止 linked clone (模板删除会导致 VM 失联)
+  cleanup 会清 machine-id/ssh host key, 绝不能在运行中的业务节点执行
+
+================================================================
+8. 与 terraform 的关系
+================================================================
+
+  terraform 的 k3s_template_id / lb.template_id 指向克隆基座
+  clone.vm_id 为 ForceNew: 换模板 ID 会触发对应 VM 全部销毁重建
+    - 新集群/新节点: 用新模板
+    - 已有集群换模板: 走滚动替换 (先建新节点 -> drain 旧节点 -> 删旧节点)
+    - 禁止直接对现有集群 apply 新模板 ID
+
+  重建模板后需确认:
+    terraform/variables.tf  k3s_template_id (当前 902, 与本次重建一致)
+    terraform/variables.tf  lb.template_id  (当前 900, 该模板已删除)
+  注意: LB VM 100 已经是 900 的完整克隆, 运行不受影响;
+        但 900 已不存在, 只有重建 LB VM 或走替换时才需要改这个 ID,
+        且修改 clone.vm_id 会 ForceNew 重建 VM, 不要直接 apply
+
+================================================================
+9. 常用命令
+================================================================
+
+  cd pve-minipc/template && scp -r . root@192.168.5.2:/root/template-mk
+  ssh root@192.168.5.2 '/root/template-mk/first.sh  -i 902 -n tpl-ubuntu-2404 -m "初始模板"'
+  ssh root@192.168.5.2 '/root/template-mk/update.sh -i 903 -f 902 -n tpl-ubuntu-2404-v2 -m "更新基线"'
+  ssh root@192.168.5.2 'qm list'
+  ssh root@192.168.5.2 'qm config 902 | grep -E "template|ciupgrade|scsihw"'
+  失败即停, VM 保留供排查:
+    qm status <id>; qm config <id>
+    放弃: qm stop <id>; qm destroy <id> --purge
+  clone 中断残留锁: qm unlock <id> 后再 destroy

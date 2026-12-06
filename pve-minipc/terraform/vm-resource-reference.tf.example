@@ -1,0 +1,291 @@
+# =============================================================================
+# proxmox_virtual_environment_vm 资源配置参考 (bpg/proxmox v0.124.0)
+# =============================================================================
+# 用途: 本文件是"参数字典 + 当前 LB 实际配置"的参考副本。
+#       .tf.example 后缀不会被 terraform 加载, 不影响 apply。
+#       所有值均为实际填充的字面值 (无变量引用), 便于直观看出类型:
+#       数字不加引号 (100 / 1 / 1024 / 300), 布尔 true/false, 字符串加引号。
+# 来源: terraform providers schema -json (40 个顶层参数 / 22 个块), 逐项核对。
+#
+# 标记说明:
+#   [在用]   当前 main.tf 已设置
+#   [可选]   可设置, 当前未设置 (由 PVE 默认行为决定)
+#   [只读]   computed-only, 写在配置里会被忽略或报错
+#   [风险]   设置有副作用, 见逐项说明
+#
+# 使用方式: 需要启用某个参数时, 把对应行的 "# " 去掉并填值, 同步到 main.tf。
+# =============================================================================
+
+
+# -----------------------------------------------------------------------------
+# 第一部分: 当前 LB(VM 100) 实际生效的配置 —— 可直接复制替换 main.tf
+# -----------------------------------------------------------------------------
+resource "proxmox_virtual_environment_vm" "lb" {
+  # [在用] VMID。PVE 内唯一; 已存在但未纳入 state 的 VMID 会导致 apply 报 "already exists"
+  vm_id = 100
+
+  # [在用] 主机名, 必须是合法 DNS 名 (cloud-init 会写入 guest hostname)
+  name = "lb"
+
+  # [在用] 目标 PVE 节点名 (单节点环境固定为 "pve")
+  node_name = "pve"
+
+  # [在用] apply 后立即开机。与 startup.order 无关, 只管 terraform 操作后的状态
+  started = true
+
+  # [在用] PVE 宿主机重启后是否自启 (对应 qm config 的 onboot: 1)
+  on_boot = true
+
+  # [在用] destroy 时用 stop 而不是 shutdown (VM 无 QGA/未开机时也能删)
+  stop_on_destroy = true
+
+  # [在用] QGA。ansible 通过 qm guest exec 依赖它; fstrim 未在此开启,
+  #        guest 侧靠 fstrim.timer + fstab 的 discard 选项做 TRIM
+  agent {
+    enabled = true
+    # timeout = 10      # [可选] 等待 QGA 数据的秒数
+    # trim    = true    # [可选] 克隆后是否自动 TRIM 磁盘, 当前未启用
+    # type    = "virtio"# [可选] 接口类型, 默认 virtio
+  }
+
+  # [在用] 克隆源。full=true 表示完整克隆 (必须, linked clone 依赖模板盘)
+  # 注意: clone 块只复制磁盘内容; 下面所有 VM 级参数会覆盖模板继承值
+  clone {
+    vm_id = 901                  # [必填] 源 VM ID (模板 901)
+    full  = true                 # [可选] true=完整克隆
+    # datastore_id = "local-lvm" # [可选] 目标存储, 未指定则跟随源
+    # node_name    = "pve"       # [可选] 源节点, 同节点可省略
+    # retries      = 3           # [可选] 并发克隆超时重试次数
+  }
+
+  # [在用] CPU。type 必须显式写 "host": provider 默认 qemu64 会覆盖模板的 host
+  cpu {
+    type    = "host"           # 宿主 CPU 透传, 性能最好; 代价是不能跨不同 CPU 主机在线迁移
+    cores   = 1                # [必填] 核心数
+    sockets = 1
+    # affinity    = "0-3"      # [可选] 绑核, 字符串形式如 "0" / "0-3" / "0,2"
+    # architecture = "x86_64"  # [可选] CPU 架构
+    # flags       = ["+aes"]   # [可选] CPU flag 列表
+    # hotplugged  = 0          # [可选] 热插 vCPU 数
+    # limit       = 0          # [可选] CPU 使用上限 (%)
+    # numa        = false      # [可选] 是否启用 NUMA
+    # units       = 1024       # [只读] computed, 不要设置
+  }
+
+  # [在用] 内存。dedicated 单位 MB, balloon 未设 (balloon: 0 = 关闭气球)
+  memory {
+    dedicated = 1024           # [必填] 内存 MB
+    # floating       = 0      # [可选] 气球最小内存 (MB), 设为 0 表示禁用气球
+    # hugepages      = "any"  # [可选] 大页
+    # keep_hugepages = false  # [可选] 关机后保留大页
+    # shared         = 0      # [可选] 共享内存 (MB)
+  }
+
+  # [在用] 机型。默认 pc (i440fx), 显式改为 q35 以获得 PCIe 总线
+  machine = "q35"
+
+  # [在用] BIOS。默认 seabios, 显式改为 OVMF (UEFI); 需配合 efi_disk 块
+  bios = "ovmf"
+
+  # [在用] SCSI 控制器。virtio-scsi-single 单控制器 + iothread, 性能优于默认 virtio-scsi-pci
+  scsi_hardware = "virtio-scsi-single"
+
+  # [在用] EFI 系统盘。bios=ovmf 时必填。4m 支持 Secure Boot;
+  #        pre_enrolled_keys=false 表示不预置密钥 (避免签名不匹配导致引导失败)
+  efi_disk {
+    datastore_id      = "local-lvm"
+    type              = "4m"
+    pre_enrolled_keys = false
+    # file_format = "raw"     # [只读] computed
+  }
+
+  # [在用] 开机自启顺序 (对应 qm config 的 startup: order=1,up=300,down=300)
+  startup {
+    order      = 1    # 启动顺序, 数字越小越先启动 (LB 要先于 k3s 起来)
+    up_delay   = 300  # 启动下一个 VM 前的等待秒数
+    down_delay = 300  # 关机超时秒数, 超时后强制停止
+  }
+
+  # [在用] cloud-init 注入。ip_config 在开机前固化 251 IP (SSH 管理入口);
+  #        252-254 由 ansible/lb 的 netplan 在开机后绑定
+  initialization {
+    ip_config {
+      ipv4 {
+        address = "192.168.5.251/24"  # CIDR 字符串
+        gateway = "192.168.5.1"       # 字符串
+      }
+    }
+    user_account {
+      username = "root"
+      password = "root"          # 字符串; 敏感值实际应放 tfvars 不入库
+    }
+    # datastore_id = "local-lvm" # [可选] cloud-init 盘存储
+    # interface    = "ide2"      # [可选] cloud-init 盘挂接接口
+    # upgrade      = false       # [可选] 首启是否自动升级包; 模板侧 ciupgrade: 0 已固化
+    # 以下为自定义 cloud-init 文件, 当前未用 (模板用 snippets 注入, 不走这里)
+    # meta_data_file_id   = "local:snippets/xxx"
+    # network_data_file_id = "local:snippets/xxx"
+    # user_data_file_id   = "local:snippets/xxx"
+    # vendor_data_file_id = "local:snippets/xxx"
+  }
+
+  # [在用] 网卡。不指定 model 时默认 virtio; MAC 由 PVE 自动生成
+  network_device {
+    bridge = "vmbr0"
+    # model       = "virtio"   # [可选] virtio / e1000 / rtl8139 等
+    # mac_address = "BC:24:..."# [可选] 显式 MAC
+    # vlan_id     = 0          # [可选] VLAN tag
+    # firewall    = false      # [可选] 是否启用 PVE 防火墙
+    # mtu         = 1500       # [可选] MTU
+    # queues      = 0          # [可选] 多队列数, 需 virtio
+    # rate_limit  = 0          # [可选] 速率限制 (MB/s)
+    # trunks      = ""         # [可选] trunk VLAN 范围
+    # disconnected = false     # [可选] 断开连接
+    # enabled     = true       # [可选] 启用网卡
+  }
+
+  # ---------------------------------------------------------------------------
+  # 以下参数当前未设置。需要时取消注释并填值。
+  # ---------------------------------------------------------------------------
+
+  # [可选] 顶层标量参数
+  # description = "lb - HAProxy L4"          # VM 备注, 纯元数据
+  # acpi = true                              # 是否启用 ACPI
+  # keyboard_layout = "en-us"                # 键盘布局
+  # tablet_device = true                     # USB tablet 设备 (VNC 用)
+  # hotplug = "network,disk"                 # 热插功能开关; "0" 禁用, "1" 全开
+  # kvm_arguments = "-cpu host"              # 透传额外 QEMU 参数, 谨慎使用
+  # pool_id = "lab"                          # 加入 PVE 资源池
+  # tags = ["lb", "prod"]                    # 标签, 纯元数据
+  # protection = false                       # 防误删标志; true 后无法删除 VM/磁盘
+  # purge_on_destroy = false                 # destroy 时是否从备份配置清除
+  # delete_unreferenced_disks_on_destroy = false # destroy 时清理未引用磁盘
+  # hook_script_file_id = "local:snippets/hook.sh" # 生命周期 hook 脚本
+  # migrate = false                          # node_name 变化时迁移而不是重建
+  # reboot = false                           # 创建后重启
+  # reboot_after_update = true               # 更新需要离线时, 是否允许 provider 自动重启
+  # timeout_clone = 1800                     # 克隆超时秒
+  # timeout_create = 1800                    # 创建超时秒
+  # timeout_migrate = 1800                   # 迁移超时秒
+  # timeout_move_disk = 1800                 # 磁盘移动超时秒
+  # timeout_reboot = 300                     # 重启超时秒
+  # timeout_shutdown_vm = 300                # 关机超时秒
+  # timeout_start_vm = 300                   # 开机超时秒
+  # timeout_stop_vm = 300                    # 强制停止超时秒
+
+  # [只读] 以下参数不要设置, 仅供 state/outputs 引用
+  # ipv4_addresses      # QGA 上报的 IPv4 (二维数组)
+  # ipv6_addresses      # QGA 上报的 IPv6
+  # network_interface_names # QGA 上报的网卡名
+  # id                  # provider 内部 ID
+  # mac_addresses       # 网卡 MAC 列表 (顶层只读视图; 设置请用 network_device.mac_address)
+
+  # [风险] 当前绝对不要加 disk 块:
+  #   disk.interface 必填, size 默认 8 (GB)。clone 场景下声明 disk 有可能
+  #   按默认值重建/调整系统盘, 破坏 cloud image 内容。磁盘参数已由模板 901
+  #   固化为 discard=on / iothread=1 / scsihw=virtio-scsi-single, 挂 60G SSD, 无需声明。
+  # disk {
+  #   interface    = "scsi0"
+  #   datastore_id = "local-lvm"
+  #   size         = 60
+  #   iothread     = true
+  #   discard      = "on"
+  #   aio          = "io_uring"   # 文档默认 io_uring; native 仅 raw block + cache=none
+  #   cache        = "none"       # 文档默认 none (direct IO)
+  #   ssd          = true         # SSD 模拟; virtio-blk 不支持
+  #   backup       = true
+  #   replicate    = false
+  #   queues       = 0            # 多队列, 需 virtio-scsi-single
+  #   serial       = ""
+  #   file_format  = "raw"        # [只读] computed
+  #   path_in_datastore = ""      # [只读] computed
+  #   file_id / import_from       # 从存储导入镜像时用, 导入后修改被忽略
+  # }
+
+  # [可选] 其余块, 按需要启用
+  # cdrom {
+  #   enabled   = false
+  #   file_id   = "local:iso/ubuntu-24.04.iso"
+  #   interface = "ide3"
+  # }
+  # vga {
+  #   type     = "serial0"   # 当前模板用 serial0 (QGA 串口)
+  #   memory   = 16          # 4-512 MB
+  #   clipboard = ""
+  # }
+  # serial_device { device = "socket" }
+  # smbios {
+  #   manufacturer = "QEMU"
+  #   product      = "Standard PC (Q35 + ICH9, 2009)"
+  #   uuid         = ""      # [只读] computed
+  #   family / serial / sku / version
+  # }
+  # rng {
+  #   source    = "/dev/urandom"  # [必填] 熵源
+  #   max_bytes = 1024            # [只读] computed
+  #   period    = 1000            # [只读] computed
+  # }
+  # watchdog {
+  #   enabled = false
+  #   model   = "i6300esb"
+  #   action  = "none"
+  # }
+  # operating_system { type = "l26" }
+  # tpm_state {
+  #   datastore_id = "local-lvm"
+  #   version      = "v2.0"   # 改 version 需要重建 VM
+  # }
+  # hostpci {
+  #   device = "hostpci0"
+  #   id     = "0000:01:00.0"     # 与 mapping 二选一
+  #   mapping = "gpu"             # 与 id 二选一
+  #   pcie   = true               # 仅 q35 支持
+  #   rombar = true
+  #   mdev / rom_file / xvga
+  # }
+  # usb {
+  #   host    = "1234:5678"       # 与 mapping 二选一
+  #   mapping = "usbdisk"
+  #   usb3    = false
+  # }
+  # virtiofs {
+  #   mapping      = "share"      # [必填] 目录映射 ID
+  #   cache        = "auto"
+  #   direct_io    = false
+  #   expose_acl   = false
+  #   expose_xattr = false
+  # }
+  # numa {
+  #   cpus      = "0"             # [必填]
+  #   device    = "n0"            # [必填]
+  #   memory    = 1024            # [必填]
+  #   hostnodes = "0"
+  #   policy    = "bind"
+  # }
+  # amd_sev { type = "std" }      # AMD SEV 加密, 当前 CPU 不适用
+  # audio_device { enabled = false }
+  # template = true               # [风险] 把 VM 转成模板; 转回普通 VM 不支持
+}
+
+
+# -----------------------------------------------------------------------------
+# 第二部分: 参数总表 (40 顶层 + 22 块)
+# -----------------------------------------------------------------------------
+# 顶层 (40):
+#   [在用]  vm_id, name, node_name, started, on_boot, stop_on_destroy,
+#           machine, bios, scsi_hardware
+#   [可选]  acpi, boot_order*, description, delete_unreferenced_disks_on_destroy,
+#           hook_script_file_id, hotplug*, keyboard_layout, kvm_arguments,
+#           mac_addresses*, migrate, network_device*, on_boot, pool_id, protection,
+#           purge_on_destroy, reboot, reboot_after_update, tags, template,
+#           timeout_clone, timeout_create, timeout_migrate, timeout_move_disk,
+#           timeout_reboot, timeout_shutdown_vm, timeout_start_vm, timeout_stop_vm
+#   [只读]  id*, ipv4_addresses, ipv6_addresses, network_interface_names
+#   (* 同时可选+computed)
+#
+# 块 (22):
+#   [在用]  agent, clone, cpu, memory, efi_disk, startup, initialization, network_device
+#   [风险]  disk (clone 场景勿用), template (顶层参数)
+#   [可选]  amd_sev, audio_device, cdrom, hostpci, numa, operating_system, rng,
+#           serial_device, smbios, tpm_state, usb, vga, virtiofs, watchdog
+# -----------------------------------------------------------------------------

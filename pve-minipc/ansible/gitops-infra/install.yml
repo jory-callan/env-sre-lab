@@ -1,0 +1,208 @@
+---
+# =============================================================================
+# install.yml - 在 shared 节点(192.168.5.10)引导 ArgoCD 并接入 gitops-infra
+# =============================================================================
+# 执行位置: 本机 (ansible 控制节点), SSH 到 shared
+# 用法: ./run.sh install   (需先 export GITEA_USER / GITEA_PASSWORD)
+#
+# 前置 (不满足会 fail, 不会硬装):
+#   1. shared 已安装 k3s 且 kubectl 可执行 (KUBECONFIG 见 vars)
+#   2. 192.168.5.103 的 Gitea(:3000) 与 zot(:20000) 可达
+#   3. gitops-infra 已 push 到 Gitea 的 main 分支
+#   4. Gitea 账号/密码或 token 通过环境变量注入 (不落盘)
+#
+# 鸡生蛋处理: 初始 ArgoCD 用 helm CLI 直接装 (values.yaml 从 Gitea raw 拉取),
+#             controller 起来后再 apply bootstrap/argocd/app.yaml 转自管理。
+# =============================================================================
+- name: Bootstrap ArgoCD on shared and onboard gitops-infra
+  hosts: shared
+  gather_facts: false
+  vars:
+    # 集群访问: shared 是 k3s server, 用其自带 admin kubeconfig
+    kubeconfig: /etc/rancher/k3s/k3s.yaml
+    argo_ns: infra-argocd
+
+    # 基础设施地址
+    gitea_host: 192.168.5.103
+    gitea_port: 3000
+    zot_port: 20000
+    gitea_repo_url: "http://{{ gitea_host }}:{{ gitea_port }}/pve-minipc/gitops-infra.git"
+    gitea_raw: "http://{{ gitea_host }}:{{ gitea_port }}/pve-minipc/gitops-infra/raw/main"
+    oci_chart: "oci://{{ gitea_host }}:{{ zot_port }}/charts/argo-cd"
+
+    # 版本 (与 gitops-infra/README.md 版本基线一致)
+    argo_chart_version: "10.11.1"
+
+  environment:
+    KUBECONFIG: "{{ kubeconfig }}"
+
+  tasks:
+    # -------------------------------------------------------------------------
+    # 阶段 1: 前置检查 (任一失败立即中止)
+    # -------------------------------------------------------------------------
+    - name: Check kubectl available on shared
+      command: kubectl version --client=true --output=yaml
+      register: kubectl_probe
+      changed_when: false
+      failed_when: kubectl_probe.rc != 0
+
+    - name: Check k3s cluster reachable
+      command: kubectl cluster-info
+      register: cluster_probe
+      changed_when: false
+      failed_when: cluster_probe.rc != 0
+
+    - name: Check helm available on shared
+      command: helm version --short
+      register: helm_probe
+      changed_when: false
+      failed_when: helm_probe.rc != 0
+
+    - name: Check Gitea (:3000) reachable
+      wait_for:
+        host: "{{ gitea_host }}"
+        port: "{{ gitea_port }}"
+        timeout: 10
+        state: started
+
+    - name: Check zot OCI registry (:20000) reachable
+      wait_for:
+        host: "{{ gitea_host }}"
+        port: "{{ zot_port }}"
+        timeout: 10
+        state: started
+
+    - name: Check gitops-infra values.yaml exists on Gitea main
+      uri:
+        url: "{{ gitea_raw }}/bootstrap/argocd/values.yaml"
+        method: GET
+        status_code: 200
+      register: values_probe
+      retries: 5
+      delay: 3
+      until: values_probe.status == 200
+
+    # -------------------------------------------------------------------------
+    # 阶段 2: 凭据注入检查 (环境变量, 不写入任何文件)
+    # -------------------------------------------------------------------------
+    - name: Read Gitea credentials from environment
+      set_fact:
+        gitea_user: "{{ lookup('env', 'GITEA_USER') }}"
+        gitea_password: "{{ lookup('env', 'GITEA_PASSWORD') }}"
+      no_log: true
+
+    - name: Assert Gitea credentials present
+      # 不加 no_log: 失败提示必须可见, 且 fail_msg 不含任何凭据值
+      assert:
+        that:
+          - gitea_user | length > 0
+          - gitea_password | length > 0
+        fail_msg: >-
+          请先 export GITEA_USER / GITEA_PASSWORD (Gitea 账号与密码或 token);
+          凭据只从环境变量读取, 不写入仓库或 playbook。
+
+    # -------------------------------------------------------------------------
+    # 阶段 3: 创建 namespace 与 repository Secret
+    # -------------------------------------------------------------------------
+    - name: Create infra-argocd namespace
+      # 必须用 shell: command 模块不解释管道符
+      shell: kubectl create namespace {{ argo_ns }} --dry-run=client -o yaml | kubectl apply -f -
+      register: ns_apply
+      changed_when: "'created' in ns_apply.stdout or 'configured' in ns_apply.stdout"
+
+    - name: Create Gitea repository Secret (git)
+      # ArgoCD repo-server 拉 git 仓库需要凭据; Secret 落在集群内, 不进仓库
+      # 用 heredoc 而不是 command 参数, 避免密码出现在进程列表
+      shell: |
+        kubectl -n {{ argo_ns }} apply -f - <<'EOF'
+        apiVersion: v1
+        kind: Secret
+        metadata:
+          name: gitops-infra-repo
+          namespace: {{ argo_ns }}
+          labels:
+            argocd.argoproj.io/secret-type: repository
+        stringData:
+          type: git
+          url: "{{ gitea_repo_url }}"
+          username: "{{ gitea_user }}"
+          password: "{{ gitea_password }}"
+        EOF
+      no_log: true
+      register: git_secret
+      changed_when: "'created' in git_secret.stdout or 'configured' in git_secret.stdout"
+
+    - name: Create zot OCI registry Secret (helm)
+      # README 已知约束: 纯 HTTP registry 的 insecureOCIForceHttp 只对精确 chart URL 生效
+      # 因此 url 必须写到 argo-cd 这个 chart 全路径
+      shell: |
+        kubectl -n {{ argo_ns }} apply -f - <<'EOF'
+        apiVersion: v1
+        kind: Secret
+        metadata:
+          name: zot-charts-repo
+          namespace: {{ argo_ns }}
+          labels:
+            argocd.argoproj.io/secret-type: repository
+        stringData:
+          type: helm
+          url: "{{ oci_chart }}"
+          insecureOCIForceHttp: "true"
+        EOF
+      register: oci_secret
+      changed_when: "'created' in oci_secret.stdout or 'configured' in oci_secret.stdout"
+
+    # -------------------------------------------------------------------------
+    # 阶段 4: 初始 ArgoCD 安装 (helm CLI 直装, 解决鸡生蛋)
+    # -------------------------------------------------------------------------
+    - name: Install ArgoCD via helm (values.yaml from Gitea raw)
+      # 不自管理阶段: 直接用 helm CLI 装 chart, values 从 Gitea 拉取, 保证与仓库一致
+      # --atomic 失败回滚, --wait 等所有 Pod Ready
+      command: >-
+        helm upgrade --install argocd {{ oci_chart }}
+        --namespace {{ argo_ns }}
+        --version {{ argo_chart_version }}
+        --values {{ gitea_raw }}/bootstrap/argocd/values.yaml
+        --atomic --wait --timeout 5m
+      register: helm_install
+      changed_when: true
+
+    - name: Wait for ArgoCD server deployment ready
+      command: >-
+        kubectl -n {{ argo_ns }} rollout status deploy/argocd-server --timeout=180s
+      changed_when: false
+
+    # -------------------------------------------------------------------------
+    # 阶段 5: 应用 gitops-infra bootstrap (controller 起来后才能 apply CR)
+    # -------------------------------------------------------------------------
+    - name: Apply AppProject platform
+      command: kubectl apply -f {{ gitea_raw }}/bootstrap/platform-project.yaml
+      register: project_apply
+      changed_when: "'created' in project_apply.stdout or 'configured' in project_apply.stdout"
+
+    - name: Apply ArgoCD self-management Application
+      # 此后 ArgoCD 由自身管理: bootstrap/argocd/app.yaml 指向 OCI chart + git values
+      command: kubectl apply -f {{ gitea_raw }}/bootstrap/argocd/app.yaml
+      register: argocd_app_apply
+      changed_when: "'created' in argocd_app_apply.stdout or 'configured' in argocd_app_apply.stdout"
+
+    - name: Apply root Application (points to applicationsets/)
+      # root 是唯一手工 apply 的入口, 由它生成 4 个集群的 ApplicationSet
+      command: kubectl apply -f {{ gitea_raw }}/bootstrap/root-app.yaml
+      register: root_apply
+      changed_when: "'created' in root_apply.stdout or 'configured' in root_apply.stdout"
+
+    # -------------------------------------------------------------------------
+    # 阶段 6: 验证
+    # -------------------------------------------------------------------------
+    - name: Show ArgoCD pods
+      command: kubectl -n {{ argo_ns }} get pods -o wide
+      changed_when: false
+
+    - name: Show applicationsets
+      command: kubectl -n {{ argo_ns }} get applicationsets
+      changed_when: false
+
+    - name: Show applications
+      command: kubectl -n {{ argo_ns }} get applications
+      changed_when: false

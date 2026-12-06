@@ -1,0 +1,67 @@
+# 由 ansible 管理 (k3s server / master) - 重新跑 playbook 会覆盖
+# 单 master, cluster-init 用内置 etcd; CNI 用内置 flannel
+cluster-init: true
+disable:
+  - traefik
+  - servicelb
+  - metrics-server
+
+# 节点间镜像 P2P
+# embedded-registry: true
+bind-address: "{{ ansible_host }}"
+node-ip: "{{ ansible_host }}"
+node-name: "{{ inventory_hostname }}"
+tls-san:
+  - "{{ ansible_host }}"
+  - "{{ inventory_hostname }}"
+  - k3s.lan
+  - k3s.server
+  - k3s-server
+
+# ---- ETCD ----
+etcd-snapshot-schedule-cron: "0 */24 * * *"
+etcd-snapshot-retention: 14
+etcd-arg:
+  - "auto-compaction-mode=periodic"
+  - "auto-compaction-retention=1h"
+  - "quota-backend-bytes=8589934592"
+  - "snapshot-count=50000"
+  - "heartbeat-interval=500"
+  - "election-timeout=5000"
+  - "log-level=warn"
+
+# ---- Kubelet (日志轮转 / GC / 资源预留) ----
+kubelet-arg:
+  - "container-log-max-size=50Mi"
+  - "container-log-max-files=3"
+  - "image-gc-high-threshold=75"
+  - "image-gc-low-threshold=65"
+  - "serialize-image-pulls=false"
+  - "system-reserved=cpu=50m,memory=512Mi,ephemeral-storage=5Gi"
+  - "kube-reserved=cpu=50m,memory=512Mi,ephemeral-storage=5Gi"
+  - "eviction-hard=memory.available<100Mi,nodefs.available<15%,imagefs.available<15%"
+  - "max-pods=110"
+
+# ---- API Server ----
+kube-apiserver-arg:
+  - "max-requests-inflight=3000"
+  - "max-mutating-requests-inflight=1000"
+  - "event-ttl=24h"
+  - "enable-admission-plugins=NodeRestriction"
+  - "service-node-port-range=30000-32767"
+  - "request-timeout=1m"
+
+# ---- Controller Manager ----
+kube-controller-manager-arg:
+  - "node-monitor-period=5s"
+  - "node-monitor-grace-period=40s"
+  - "terminated-pod-gc-threshold=1000"
+
+kube-proxy-arg:
+  - "conntrack-max-per-core=131072"
+  - "conntrack-min=1048576"
+
+# ---- 安全 ----
+secrets-encryption: true
+protect-kernel-defaults: true
+write-kubeconfig-mode: "600"

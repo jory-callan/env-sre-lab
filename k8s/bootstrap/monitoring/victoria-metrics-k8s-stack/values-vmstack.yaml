@@ -1,0 +1,570 @@
+# ── victoria-metrics-k8s-stack values ──────────────────────
+# 统一监控栈：指标 + 日志 + Trace
+#
+# 本文件按 VictoriaMetrics 产品线排列，阅读顺序：
+#   1. 全局 / Operator
+#   2. VM（Metrics）  : vmagent / vmsingle / vmalert / alertmanager
+#   3. VL（Logs）     : vlsingle / vlagent
+#   4. VT（Traces）   : vtsingle
+#   5. 指标采集支撑    : node-exporter / kube-state-metrics / control plane
+#   6. Grafana 与默认 Dashboard / 规则 / 数据源
+#
+# 注：VictoriaTraces 没有 vt-agent 这类采集器，trace 一律由应用或
+# OTel Collector 通过 OTLP 直接写入 vtsingle（详见 README）。
+
+# fullnameOverride 统一命名前缀，所有组件名变为 <component>-monitoring
+# 如: vmsingle-monitoring / vmagent-monitoring / vmalert-monitoring
+fullnameOverride: "monitoring"
+
+# ── 显式固定镜像版本 ────────────────────────────────────
+# chart 0.98.1 通过 global.versions 给 Operator 托管组件提供默认 tag；
+# 这里显式钉死，避免 Operator 默认值与预期不一致。
+global:
+  versions:
+    metrics: v1.156.0
+    logs: v1.53.0
+    traces: v0.13.0
+    alertmanager: v0.34.2
+
+# ════════════════════════════════════════════════════════
+# 0. VictoriaMetrics Operator
+# ════════════════════════════════════════════════════════
+victoria-metrics-operator:
+  enabled: true
+  crds:
+    plain: true
+  operator:
+    disable_prometheus_converter: false
+    image:
+      tag: v0.75.2
+
+# ════════════════════════════════════════════════════════
+# 1. VM — Metrics
+# ════════════════════════════════════════════════════════
+
+# ── VMAgent（指标采集器）────────────────────────────────
+vmagent:
+  enabled: true
+  spec:
+    image:
+      tag: v1.156.0
+    selectAllByDefault: true
+    # ── Prometheus 兼容模式 ──────────────────────────────
+    # 空选择器 = 匹配所有命名空间；配合 selectAllByDefault 选中全部
+    # ServiceMonitor/PodMonitor 转换出的 VMServiceScrape/VMPodScrape
+    serviceScrapeNamespaceSelector: {}
+    podScrapeNamespaceSelector: {}
+    probeNamespaceSelector: {}
+    scrapeConfigNamespaceSelector: {}
+    scrapeInterval: 20s
+    port: "8429"
+    # 环境标识：给本集群所有指标统一附加 env 标签
+    # 取值按集群设置：demo | dev | staging | prod
+    # 环境属于维度标签，不单独造一条“环境指标”，否则无法用于过滤/聚合
+    externalLabels:
+      env: demo
+    resources:
+      requests:
+        cpu: 20m
+        memory: 128Mi
+    extraArgs:
+      promscrape.streamParse: "true"
+
+# ── VMSingle（指标存储 + 查询）───────────────────────────
+vmsingle:
+  enabled: true
+  spec:
+    image:
+      tag: v1.156.0
+    # chart 默认 1（个月），显式设为 7d 与 README 保持一致
+    retentionPeriod: "7d"
+    resources:
+      requests:
+        cpu: 50m
+        memory: 256Mi
+      limits:
+        cpu: 1000m
+        memory: 1Gi
+    storage:
+      # 使用集群默认 StorageClass（local-path）；切换 NFS 时取消注释
+      # storageClassName: nfs-client
+      resources:
+        requests:
+          storage: 5Gi
+  # Gateway API 暴露（网关: infra-gateway/gw，HTTPS listener *.demo.internal）
+  route:
+    enabled: true
+    parentRefs:
+      - name: gw
+        namespace: infra-gateway
+    hostnames:
+      - metrics.demo.internal
+
+vmcluster:
+  enabled: false
+
+# ── VMAlert（告警规则引擎）─────────────────────────────
+vmalert:
+  enabled: true
+  spec:
+    image:
+      tag: v1.156.0
+    selectAllByDefault: true
+    # PrometheusRule 转换出的 VMRule 跨命名空间生效
+    ruleNamespaceSelector: {}
+    evaluationInterval: 30s
+    resources:
+      requests:
+        cpu: 20m
+        memory: 128Mi
+
+# ── AlertManager（告警管理 + 飞书通知）────────────────
+alertmanager:
+  enabled: true
+  spec:
+    image:
+      tag: v0.34.2
+    replicaCount: 1
+    selectAllByDefault: true
+    resources:
+      requests:
+        cpu: 20m
+        memory: 64Mi
+  config:
+    route:
+      receiver: feishu
+      group_by: ["alertname", "severity"]
+      group_wait: 10s
+      group_interval: 30s
+      repeat_interval: 6h
+      routes:
+        - receiver: 'null'
+          matchers:
+            - alertname = "Watchdog"
+        - receiver: 'null'
+          matchers:
+            - alertname = "InfoInhibitor"
+    receivers:
+      - name: 'null'
+      - name: feishu
+        webhook_configs:
+          - url: "http://webhook2im.webhook2im:3000/alertmanager"
+            send_resolved: true
+
+# ════════════════════════════════════════════════════════
+# 2. VL — Logs
+# ════════════════════════════════════════════════════════
+
+# ── VLSingle（日志存储）────────────────────────────────
+vlsingle:
+  enabled: true
+  spec:
+    image:
+      tag: v1.53.0
+    retentionPeriod: "7d"
+    replicaCount: 1
+    resources:
+      requests:
+        cpu: 50m
+        memory: 256Mi
+    storage:
+      accessModes:
+        - ReadWriteOnce
+      resources:
+        requests:
+          storage: 10Gi
+      # 使用集群默认 StorageClass（local-path）；切换 NFS 时取消注释
+      # storageClassName: nfs-client
+  route:
+    enabled: true
+    parentRefs:
+      - name: gw
+        namespace: infra-gateway
+    hostnames:
+      - logs.demo.internal
+
+vlcluster:
+  enabled: false     # 集群模式，chart 原生支持，只是没开
+
+# ── VLAgent（日志采集 DaemonSet）────────────────────────
+vlagent:
+  enabled: false                 # 与 fluent-bit 二选一，别同时采同一批容器日志
+  spec:
+    image:
+      repository: victoriametrics/vlagent
+      tag: v1.53.0
+    # 写入目标，可多个（复制 / 多集群 VL）
+    remoteWrite:
+      - url: http://vlsingle-monitoring.monitoring.svc:9428/insert/native
+      # - url: http://vlsingle-dr.other.svc:9428/insert/native
+    # 磁盘缓冲（默认 ephemeral，Pod 删除会丢；生产建议挂卷）
+    remoteWriteSettings:
+      tmpDataPath: /var/lib/vlagent-data
+      maxDiskUsagePerURL: 1GiB
+    storage:
+      volumeClaimTemplate:
+        spec:
+          resources:
+            requests:
+              storage: 10Gi
+    # K8s 容器日志采集（DaemonSet 模式）
+    k8sCollector:
+      enabled: true
+    # 接收 syslog（TCP/UDP），可同时开
+    syslogSpec:
+      tcpListeners:
+        - listenPort: 8094
+          tenantID: "0:0"
+      udpListeners:
+        - listenPort: 8095
+          tenantID: "0:0"
+    # 细粒度行为都通过 extraArgs 传成命令行 flag
+    extraArgs:
+      envflag.enable: "true"          # 让 %{HOSTNAME} 生效
+      insert.maxLineSizeBytes: 1MiB
+      # 逗号分隔，字段必须是 vlagent 已经 enrich 到日志里的字段
+      kubernetesCollector.streamFields: "env,stream,kubernetes.pod_namespace,kubernetes.pod_labels.app,kubernetes.pod_name,kubernetes.container_name"
+      # Pod 标签默认就会带上；要用注解做维度时打开
+      kubernetesCollector.includePodLabels: "true"
+      kubernetesCollector.includePodAnnotations: "false"
+      # 想加自定义常量维度，先 extraFields，再进 streamFields
+      kubernetesCollector.extraFields: '{"env":"demo"}'
+      kubernetesCollector.excludeFilter: 'kubernetes.pod_namespace:in(kube-system) or kubernetes.pod_name:=%{HOSTNAME}'
+      kubernetesCollector.msgField: "message,msg,log"
+      kubernetesCollector.timeField: "time,timestamp,ts"
+      kubernetesCollector.ignoreFields: "kubernetes.pod_id"
+    resources:
+      requests:
+        cpu: 20m
+        memory: 50Mi
+      limits:
+        cpu: 200m
+        memory: 256Mi
+    # 采宿主机文件时需要挂 hostPath（fileCollector 示例见下）
+    # volumes:
+    #   - name: host-logs
+    #     hostPath:
+    #       path: /var/log
+    # volumeMounts:
+    #   - name: host-logs
+    #     mountPath: /host-logs
+    #     readOnly: true
+
+# ════════════════════════════════════════════════════════
+# 3. VT — Traces（无 vt-agent，OTLP 直写 vtsingle）
+# ════════════════════════════════════════════════════════
+
+# ── VTSingle（trace 存储，VictoriaTraces）──────────────
+vtsingle:
+  enabled: true
+  spec:
+    image:
+      tag: v0.13.0
+    retentionPeriod: "7d"
+    replicaCount: 1
+    # OTLP/HTTP 写入与 Jaeger 查询均走 10428
+    port: "10428"
+    resources:
+      requests:
+        cpu: 50m
+        memory: 256Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi
+    storage:
+      accessModes:
+        - ReadWriteOnce
+      resources:
+        requests:
+          storage: 10Gi
+      # 使用集群默认 StorageClass（local-path）；切换 NFS 时取消注释
+      # storageClassName: nfs-client
+  route:
+    enabled: true
+    parentRefs:
+      - name: gw
+        namespace: infra-gateway
+    hostnames:
+      - traces.demo.internal
+
+vtcluster:
+  enabled: false
+
+# ════════════════════════════════════════════════════════
+# 4. 指标采集支撑组件
+# ════════════════════════════════════════════════════════
+
+# ── Node Exporter（宿主机指标底座）─────────────────────
+# 提供 node_cpu_* / node_memory_* / node_disk_* / node_filesystem_*（含 inode）
+# / node_network_* / node_load*，是宿主机与 K8s 节点监控的默认数据源。
+# 镜像仓库为 quay.io/prometheus/node-exporter，tag 显式钉死最新稳定版
+prometheus-node-exporter:
+  enabled: true
+  image:
+    tag: v1.12.1
+  # 抓取声明优先使用 VM 原生 CRD（VMServiceScrape）；
+  # 下面的 Prometheus ServiceMonitor 配置保留作兼容/备用，默认关闭。
+  # X 两者不要同时对同一目标启用，否则同一份指标会被抓取两次。
+  vmScrape:
+    enabled: true
+  # need prometheus crd
+  prometheus:
+    monitor:
+      enabled: false
+      interval: 30s
+      scrapeTimeout: 15s
+      # 附加到 node-exporter 指标上的 job 标签（Service 已有 jobLabel）
+      jobLabel: jobLabel
+      relabelings:
+        # 让指标携带 node 名，便于按节点聚合
+        - sourceLabels: [__meta_kubernetes_pod_node_name]
+          targetLabel: node
+
+
+kube-state-metrics:
+  enabled: true
+  resources:
+    requests:
+      cpu: 10m
+      memory: 96Mi
+    limits:
+      cpu: 200m
+      memory: 256Mi
+
+# ── 控制平面组件 — k3s 无独立端点
+kubeControllerManager:
+  enabled: true
+  service:
+    enabled: false
+kubeScheduler:
+  enabled: true
+  service:
+    enabled: false
+kubeEtcd:
+  enabled: false
+
+# ── Catalog（默认 Dashboard）──────────────────────────
+# 保持默认，chart 自动加载 kube-prometheus 系列 dashboard
+
+# ════════════════════════════════════════════════════════
+# 5. Grafana / Dashboard / 规则 / 数据源
+# ════════════════════════════════════════════════════════
+
+# ── Grafana ──────────────────────────────────────────────
+grafana:
+  enabled: true
+  adminPassword: admin123
+  defaultDashboardsTimezone: Asia/Shanghai
+
+  # ── 安全上下文 ──────────────────────────────────────
+  # 默认 StorageClass（local-path）下可正常 chown；若切到 NFS（root_squash）则无效
+  initChownData:
+    enabled: true
+
+  # ── Gateway API 暴露 ────────────────────────────────
+  route:
+    main:
+      enabled: true
+      parentRefs:
+        - name: gw
+          namespace: infra-gateway
+      hostnames:
+        - grafana.demo.internal
+
+  # ── 持久化 ──────────────────────────────────────────
+  persistence:
+    enabled: true
+    # 使用集群默认 StorageClass（local-path）；切换 NFS 时取消注释
+    # storageClassName: nfs-client
+    size: 5Gi
+
+  # ── Sidecar — 启用 datasource sidecar（chart 默认 datasource 依赖它）─
+  sidecar:
+    datasources:
+      enabled: true       # 启用 chart 内置的 3 个 datasource 自动部署
+      label: grafana_datasource
+      labelValue: "1"
+    dashboards:
+      enabled: true
+      label: grafana_dashboard
+      labelValue: "1"
+      # 允许按 ConfigMap 注解 k8s-sidecar-target-directory 把面板放到子目录
+      folderAnnotation: k8s-sidecar-target-directory
+      provider:
+        # 子目录映射为 Grafana 文件夹（配合 dashboard/install-dashboards.sh）
+        foldersFromFilesStructure: true
+
+  # ── Grafana 配置 ──────────────────────────────────────
+  grafana.ini:
+    plugins:
+      # 两个插件均未签名：victoriametrics-metrics-datasource + victoriametrics-logs-datasource
+      allow_loading_unsigned_plugins: victoriametrics-metrics-datasource,victoriametrics-logs-datasource
+
+  # ── 插件安装（initContainer 自动下载）────────────────
+  # 幂等：如果插件已存在 PVC 上则跳过下载
+  # chmod 755 解决 NFS 环境（root_squash）下跨 PVC 生命周期的权限问题
+  extraInitContainers:
+    - name: download-vm-metrics-plugin
+      image: busybox:1.38.0
+      command:
+        - sh
+        - -c
+        - |
+          set -e
+          PLUGIN_DIR="/var/lib/grafana/plugins/victoriametrics-metrics-datasource"
+          if [ -d "$PLUGIN_DIR" ] && [ -f "$PLUGIN_DIR/plugin.json" ]; then
+            echo "✅ victoriametrics-metrics-datasource already installed, skipping"
+            chmod -R 755 "$PLUGIN_DIR"
+            exit 0
+          fi
+          mkdir -p /var/lib/grafana/plugins
+          cd /var/lib/grafana/plugins
+          echo "⬇️ Downloading victoriametrics-metrics-datasource v0.25.2..."
+          wget -q -O plugin.tar.gz \
+            "https://gh-proxy.com/https://github.com/VictoriaMetrics/victoriametrics-datasource/releases/download/v0.25.2/victoriametrics-metrics-datasource-v0.25.2.tar.gz"
+          tar -xzf plugin.tar.gz
+          rm plugin.tar.gz
+          chmod -R 755 "$PLUGIN_DIR"
+          echo "✅ victoriametrics-metrics-datasource installed"
+      volumeMounts:
+        - name: storage
+          mountPath: /var/lib/grafana
+
+    - name: download-vm-logs-plugin
+      image: busybox:1.38.0
+      command:
+        - sh
+        - -c
+        - |
+          set -e
+          PLUGIN_DIR="/var/lib/grafana/plugins/victoriametrics-logs-datasource"
+          if [ -d "$PLUGIN_DIR" ] && [ -f "$PLUGIN_DIR/plugin.json" ]; then
+            echo "✅ victoriametrics-logs-datasource already installed, skipping"
+            chmod -R 755 "$PLUGIN_DIR"
+            exit 0
+          fi
+          mkdir -p /var/lib/grafana/plugins
+          cd /var/lib/grafana/plugins
+          echo "⬇️ Downloading victoriametrics-logs-datasource v0.29.0..."
+          wget -q -O plugin.tar.gz \
+            "https://gh-proxy.com/https://github.com/VictoriaMetrics/victorialogs-datasource/releases/download/v0.29.0/victoriametrics-logs-datasource-v0.29.0.tar.gz"
+          tar -xzf plugin.tar.gz
+          rm plugin.tar.gz
+          chmod -R 755 "$PLUGIN_DIR"
+          echo "✅ victoriametrics-logs-datasource installed"
+      volumeMounts:
+        - name: storage
+          mountPath: /var/lib/grafana
+  resources:
+    requests:
+      cpu: 20m
+      memory: 512Mi
+    limits:
+      cpu: 500m
+      memory: 1Gi
+
+defaultDashboards:
+  enabled: true
+  # Dashboard 同步源改走 gh-proxy 镜像（与 Grafana 插件下载保持一致）。
+  # 原因：sync-job 是 post-upgrade hook，直连 raw.githubusercontent.com 在国内会长时间挂起，
+  # 导致 helm upgrade 超过 --timeout 后把 release 标记为 failed。
+  # 如需恢复官方直连，删除本 sources 块即可回落到 chart 默认源。
+  sources:
+    kube-prometheus:
+      url: https://gh-proxy.com/https://raw.githubusercontent.com/prometheus-operator/kube-prometheus/main/manifests/grafana-dashboardDefinitions.yaml
+    victoriametrics-single-node:
+      url: https://gh-proxy.com/https://raw.githubusercontent.com/VictoriaMetrics/VictoriaMetrics/master/dashboards/victoriametrics.json
+      enabled: '{{ .Values.vmsingle.enabled }}'
+    victoriametrics-vmagent:
+      url: https://gh-proxy.com/https://raw.githubusercontent.com/VictoriaMetrics/VictoriaMetrics/master/dashboards/vmagent.json
+      enabled: '{{ .Values.vmagent.enabled }}'
+    victoriametrics-vmalert:
+      url: https://gh-proxy.com/https://raw.githubusercontent.com/VictoriaMetrics/VictoriaMetrics/master/dashboards/vmalert.json
+      enabled: '{{ .Values.vmalert.enabled }}'
+    victoriametrics-operator:
+      url: https://gh-proxy.com/https://raw.githubusercontent.com/VictoriaMetrics/VictoriaMetrics/master/dashboards/operator.json
+      enabled: '{{ index .Values "victoria-metrics-operator" "enabled" }}'
+    victorialogs-single-node:
+      url: https://gh-proxy.com/https://raw.githubusercontent.com/VictoriaMetrics/VictoriaLogs/master/dashboards/victorialogs.json
+      enabled: '{{ .Values.vlsingle.enabled }}'
+    victoriatraces-single-node:
+      url: https://gh-proxy.com/https://raw.githubusercontent.com/VictoriaMetrics/VictoriaTraces/master/dashboards/victoriatraces.json
+      enabled: '{{ .Values.vtsingle.enabled }}'
+    kubernetes-views-global:
+      url: https://gh-proxy.com/https://raw.githubusercontent.com/dotdc/grafana-dashboards-kubernetes/master/dashboards/k8s-views-global.json
+    kubernetes-views-namespaces:
+      url: https://gh-proxy.com/https://raw.githubusercontent.com/dotdc/grafana-dashboards-kubernetes/master/dashboards/k8s-views-namespaces.json
+    kubernetes-views-pods:
+      url: https://gh-proxy.com/https://raw.githubusercontent.com/dotdc/grafana-dashboards-kubernetes/master/dashboards/k8s-views-pods.json
+    kubernetes-views-nodes:
+      url: https://gh-proxy.com/https://raw.githubusercontent.com/dotdc/grafana-dashboards-kubernetes/master/dashboards/k8s-views-nodes.json
+    kubernetes-system-api-server:
+      url: https://gh-proxy.com/https://raw.githubusercontent.com/dotdc/grafana-dashboards-kubernetes/master/dashboards/k8s-system-api-server.json
+      enabled: '{{ .Values.kubeApiServer.enabled }}'
+    kubernetes-system-coredns:
+      url: https://gh-proxy.com/https://raw.githubusercontent.com/dotdc/grafana-dashboards-kubernetes/master/dashboards/k8s-system-coredns.json
+      enabled: '{{ .Values.coreDns.enabled }}'
+
+# 告警规则同步源同样走 gh-proxy；未列出的源沿用 chart 默认（多为 disabled）
+defaultRules:
+  sources:
+    alertmanager:
+      url: https://gh-proxy.com/https://raw.githubusercontent.com/prometheus-operator/kube-prometheus/main/manifests/alertmanager-prometheusRule.yaml
+      enabled: '{{ .Values.alertmanager.enabled }}'
+    kubernetes:
+      url: https://gh-proxy.com/https://raw.githubusercontent.com/prometheus-operator/kube-prometheus/main/manifests/kubePrometheus-prometheusRule.yaml
+    kubernetes-control-plane:
+      url: https://gh-proxy.com/https://raw.githubusercontent.com/prometheus-operator/kube-prometheus/main/manifests/kubernetesControlPlane-prometheusRule.yaml
+    kube-state-metrics:
+      url: https://gh-proxy.com/https://raw.githubusercontent.com/prometheus-operator/kube-prometheus/main/manifests/kubeStateMetrics-prometheusRule.yaml
+      enabled: '{{ index .Values "kube-state-metrics" "enabled" }}'
+    vmhealth:
+      url: https://gh-proxy.com/https://raw.githubusercontent.com/VictoriaMetrics/VictoriaMetrics/master/deployment/docker/rules/alerts-health.yml
+      enabled: '{{ or .Values.vmsingle.enabled .Values.vmcluster.enabled }}'
+    vmagent:
+      url: https://gh-proxy.com/https://raw.githubusercontent.com/VictoriaMetrics/VictoriaMetrics/master/deployment/docker/rules/alerts-vmagent.yml
+      enabled: '{{ .Values.vmagent.enabled }}'
+    vmalert:
+      url: https://gh-proxy.com/https://raw.githubusercontent.com/VictoriaMetrics/VictoriaMetrics/master/deployment/docker/rules/alerts-vmalert.yml
+      enabled: '{{ .Values.vmalert.enabled }}'
+    vmsingle:
+      url: https://gh-proxy.com/https://raw.githubusercontent.com/VictoriaMetrics/VictoriaMetrics/master/deployment/docker/rules/alerts-single-node.yml
+      enabled: '{{ .Values.vmsingle.enabled }}'
+    vmoperator:
+      url: https://gh-proxy.com/https://raw.githubusercontent.com/VictoriaMetrics/operator/master/config/alerting/vmoperator-rules.yaml
+      enabled: '{{ index .Values "victoria-metrics-operator" "enabled" }}'
+    vlhealth:
+      url: https://gh-proxy.com/https://raw.githubusercontent.com/VictoriaMetrics/VictoriaLogs/master/deployment/docker/rules/alerts-health.yml
+      enabled: '{{ or .Values.vlsingle.enabled .Values.vlcluster.enabled .Values.vlagent.enabled }}'
+    victorialogs:
+      url: https://gh-proxy.com/https://raw.githubusercontent.com/VictoriaMetrics/VictoriaLogs/master/deployment/docker/rules/alerts-vlogs.yml
+      enabled: '{{ or .Values.vlsingle.enabled .Values.vlcluster.enabled }}'
+    victoriatraces:
+      url: https://gh-proxy.com/https://raw.githubusercontent.com/VictoriaMetrics/VictoriaTraces/master/deployment/docker/rules/alerts-vtraces.yml
+      enabled: '{{ or .Values.vtsingle.enabled .Values.vtcluster.enabled }}'
+    vthealth:
+      url: https://gh-proxy.com/https://raw.githubusercontent.com/VictoriaMetrics/VictoriaTraces/master/deployment/docker/rules/alerts-health.yml
+      enabled: '{{ or .Values.vtsingle.enabled .Values.vtcluster.enabled }}'
+
+# ── 默认 Datasource（chart 内置，3 个 datasource）───────
+# chart 自动填充 VMSingle/VLSingle 的 URL
+defaultDatasources:
+  victoriametrics:
+    datasources:
+      - name: VictoriaMetrics
+        type: prometheus
+        access: proxy
+        uid: VictoriaMetrics
+        isDefault: true
+      - name: VictoriaMetrics (Native)
+        type: victoriametrics-metrics-datasource
+        access: proxy
+        uid: VictoriaMetricsDS
+        isDefault: false
+  victorialogs:
+    datasources:
+      - name: VictoriaLogs
+        type: victoriametrics-logs-datasource
+        access: proxy
+        uid: VictoriaLogs
+        isDefault: false

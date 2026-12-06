@@ -1,0 +1,52 @@
+---
+# 模板 901 机型/BIOS/CPU 固化: q35 + OVMF + host CPU
+# 幂等: 先读 qm config, 仅当目标值缺失时才 qm set
+- name: Tune VM template 901 (q35 + OVMF + host CPU)
+  hosts: pve
+  become: true
+  gather_facts: false
+  vars:
+    tpl_vmid: 901
+
+  tasks:
+    - name: Read template config
+      command: qm config {{ tpl_vmid }}
+      register: tpl_cfg
+      changed_when: false
+
+    - name: Assert target is a template
+      assert:
+        that: "'template: 1' in tpl_cfg.stdout"
+        fail_msg: "VM {{ tpl_vmid }} 不是 template 或不存在"
+
+    - name: Set machine / bios / cpu / scsihw
+      command: >
+        qm set {{ tpl_vmid }}
+        --machine q35
+        --bios ovmf
+        --cpu host
+        --scsihw virtio-scsi-single
+      when: >-
+        'machine: q35' not in tpl_cfg.stdout_lines or
+        'bios: ovmf' not in tpl_cfg.stdout_lines or
+        'cpu: host' not in tpl_cfg.stdout_lines or
+        'scsihw: virtio-scsi-single' not in tpl_cfg.stdout_lines
+
+    - name: Add EFI disk (4m, no pre-enrolled keys)
+      command: qm set {{ tpl_vmid }} --efidisk0 local-lvm:0,efitype=4m,pre-enrolled-keys=0
+      when: "'efidisk0:' not in tpl_cfg.stdout"
+
+    - name: Read final template config
+      command: qm config {{ tpl_vmid }}
+      register: tpl_final
+      changed_when: false
+
+    - name: Verify tuned values
+      assert:
+        that:
+          - "'cpu: host' in tpl_final.stdout_lines"
+          - "'machine: q35' in tpl_final.stdout_lines"
+          - "'bios: ovmf' in tpl_final.stdout_lines"
+          - "'efidisk0:' in tpl_final.stdout"
+          - "'scsihw: virtio-scsi-single' in tpl_final.stdout_lines"
+        success_msg: "Template {{ tpl_vmid }} tuned: q35 / OVMF / host CPU / virtio-scsi-single"

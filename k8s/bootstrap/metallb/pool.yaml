@@ -1,0 +1,18 @@
+# 每个集群只放自己的 VIP，避免 L2 抢地址。
+apiVersion: metallb.io/v1beta1
+kind: IPAddressPool
+metadata:
+  name: shared
+  namespace: metallb-system
+spec:
+  addresses:
+    - 192.168.5.250/32
+---
+apiVersion: metallb.io/v1beta1
+kind: L2Advertisement
+metadata:
+  name: shared
+  namespace: metallb-system
+spec:
+  ipAddressPools:
+    - shared

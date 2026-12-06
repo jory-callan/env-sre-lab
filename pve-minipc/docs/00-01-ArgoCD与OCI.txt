@@ -1,0 +1,22 @@
+ArgoCD 与 OCI Helm 通用规则
+说明: 去环境化, 适用于任意 OCI 仓库 + ArgoCD
+
+1. OCI Helm 的 Application:
+   repoURL 必须写到 chart 全路径, 并配 path: .
+   例: repoURL=oci://<registry>/<path>/<chart>, path=., targetRevision=<chart版本>
+   禁止: repoURL 只写目录 + chart 字段, 会报 cannot get digest .../<path>:<ver>: not found
+
+2. 纯 HTTP registry:
+   insecureOCIForceHttp 只对"精确 chart URL"的 repository Secret 生效
+   挂在基地址 Secret、repo-creds 模板上均无效, 客户端仍走 HTTPS 并报
+   server gave HTTP response to HTTPS client
+   结论: 每新增一个 chart, 同时建一条精确 URL 的 repository Secret
+
+3. 自托管 ArgoCD 的 Application:
+   prune: false, 防止误删控制面自身
+
+4. Chart 版本:
+   使用不可变版本号, 禁止 latest; 升级只改 targetRevision
+
+5. 排查顺序:
+   先 helm pull 验证 chart 可拉取, 再查 Application, 不要反向

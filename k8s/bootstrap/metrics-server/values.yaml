@@ -1,0 +1,22 @@
+# Metrics Server Helm values (chart 3.14.0 / app 0.8.1 -> image v0.9.1)
+#
+# k3s 相关说明:
+#   - kubelet serving 证书自签名, 必须 --kubelet-insecure-tls, 否则 APIService 永远 unhealthy
+#   - 节点 Hostname(ubuntu24) 不可解析, 连接 kubelet 只用 InternalIP
+#     (chart 默认已带 --kubelet-preferred-address-types=InternalIP,ExternalIP,Hostname)
+#   - k3s 配置须保留 disable: metrics-server, 否则内置 addon 会抢同一个 APIService
+image:
+  # chart 3.14.0 打包 0.8.1, 这里跟进最新 patch
+  tag: v0.9.1
+
+args:
+  - --kubelet-insecure-tls
+
+# 单节点 2C5G, chart 默认 100m/200Mi 偏大
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    cpu: 150m
+    memory: 128Mi

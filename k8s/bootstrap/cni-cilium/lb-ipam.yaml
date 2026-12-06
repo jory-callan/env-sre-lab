@@ -1,0 +1,33 @@
+# LoadBalancer 地址池 + L2(ARP) 宣告策略
+#
+# 目标: *.demo.internal -> 192.168.5.250 (局域网 192.168.5.0/24)
+# 生效链路: Service(type=LoadBalancer) -> LB-IPAM 从池里分配 192.168.5.250
+#          -> L2AnnouncementPolicy 让节点在 ens224 上应答该 VIP 的 ARP
+#
+# 版本说明 (Cilium 1.20.4):
+#   CiliumLoadBalancerIPPool      -> cilium.io/v2
+#   CiliumL2AnnouncementPolicy    -> cilium.io/v2alpha1
+#
+# 注意: 单 IP 必须用 start/stop 形式。写成 cidr: 192.168.5.250/32 时,
+# 首末地址保留规则会让池里没有可用地址。
+apiVersion: cilium.io/v2
+kind: CiliumLoadBalancerIPPool
+metadata:
+  name: lan-pool
+spec:
+  blocks:
+    - start: 192.168.5.250
+      stop: 192.168.5.250
+---
+apiVersion: cilium.io/v2alpha1
+kind: CiliumL2AnnouncementPolicy
+metadata:
+  name: lan-l2
+spec:
+  loadBalancerIPs: true
+  externalIPs: false
+  interfaces:
+    - "^ens224$"
+  nodeSelector:
+    matchLabels:
+      kubernetes.io/os: linux

@@ -1,0 +1,73 @@
+# chart 默认 values — kdebug
+# 实例覆盖在 test-default/values.yaml
+---
+replicaCount: 1
+
+image:
+  repository: ghcr.io/jory-callan/kdebug
+  tag: v1.0.2
+  pullPolicy: IfNotPresent
+
+nameOverride: ""
+fullnameOverride: ""
+
+service:
+  port: 80
+  targetPort: 8080
+
+nodePort:
+  enabled: false
+  port: 30302
+
+autoscaling:
+  enabled: false
+  minReplicas: 1
+  maxReplicas: 3
+  targetCPUUtilizationPercentage: 80
+
+pdb:
+  enabled: false
+  minAvailable: 1
+
+podAntiAffinity:
+  enabled: false
+  topologyKey: kubernetes.io/hostname
+
+# 复用已有 Envoy Gateway（infra-gateway/gw），HTTPRoute 由本 chart 生成
+gateway:
+  enabled: false
+  className: eg
+  create: false
+  name: gw
+  namespace: infra-gateway
+  httpRoutes: []
+
+resourceQuota:
+  enabled: false
+  quota: {}
+  limitRange:
+    default:
+      cpu: ""
+      memory: ""
+    defaultRequest:
+      cpu: ""
+      memory: ""
+    max:
+      cpu: ""
+      memory: ""
+
+resources:
+  # ──────────────────────────────────────────
+  # 生产推荐值:
+  #   requests:
+  #     cpu: 100m
+  #     memory: 64Mi
+  #   limits:
+  #     cpu: 200m
+  #     memory: 128Mi
+  # ──────────────────────────────────────────
+  # 当前环境最低配置（requests.memory + limits.memory 必配，CPU 不做限制）:
+  requests:
+    memory: 32Mi
+  limits:
+    memory: 128Mi

@@ -1,0 +1,124 @@
+PVE 虚拟机备份与恢复 (vzdump / qmrestore)
+场景: 单节点 PVE 换盘重装, 保留 VM 100(lb) 和 VM 800(windows10ltsc)
+
+环境
+  PVE host: 192.168.5.2 (root/admin123, 重装后密码)
+  web 服务: python3 -m http.server 8000, 工作目录 /var/lib/vz/template/iso
+  备份中转: 另一台机器 /root/backup
+  新盘: Dahua C800 SSD 477G (ROTA=0), root 49G, data thinpool 400G
+
+
+一、备份 (旧 PVE 上执行)
+
+1. 前置检查
+    df -h /var/lib/vz                     # 确认空间足够
+    qm list                               # 确认目标 VM 状态 (stopped 最稳妥)
+    ls -lah /var/lib/vz/template/iso/     # ISO 文件位置
+
+2. 执行备份 (zstd 压缩, 输出到 web 目录供浏览器下载)
+    vzdump 100 800 \
+      --mode snapshot \
+      --compress zstd \
+      --dumpdir /var/lib/vz/template/iso \
+      --quiet 0
+
+    参数含义:
+      --mode snapshot   停机/运行中一致的快照模式, 对 stopped VM 就是直接读盘
+      --compress zstd   压缩算法, 比 gzip 快很多
+      --dumpdir         输出目录; 这里指向 web 根目录, 便于浏览器下载
+      --quiet 0         输出进度日志
+
+    实际耗时约 4 分钟。sparse 效果显著:
+      VM 100: 60.5G 逻辑盘, 94% 零数据, 备份后 1.3G
+      VM 800: 40G 逻辑盘, 84% 零数据, 备份后 3.6G
+
+3. 生成校验文件 (在备份目录执行)
+    cd /var/lib/vz/template/iso
+    sha256sum *.vma.zst > SHA256SUMS-vm-backups.txt
+
+4. 下载
+    浏览器打开 http://192.168.5.2:8000/ 下载:
+      vzdump-qemu-100-2026_12_02-23_34_01.vma.zst
+      vzdump-qemu-800-2026_12_02-23_35_29.vma.zst
+      SHA256SUMS-vm-backups.txt
+    放到新机器的 /root/backup/
+
+5. 校验 (换盘后, 恢复前必做)
+    cd /root/backup
+    sha256sum -c SHA256SUMS-vm-backups.txt
+    两行都显示 OK 才算完整。未完成校验不要拆旧盘。
+
+
+二、恢复 (新 PVE 上执行)
+
+1. 前置检查
+    qm list                               # 目标 vmid 必须空闲, 否则 restore 报 "already exists"
+    df -h / /var/lib/vz
+    lvs -o lv_name,lv_size,data_percent /dev/pve/data
+
+2. 执行恢复
+    qmrestore /root/backup/vzdump-qemu-100-2026_12_02-23_34_01.vma.zst 100
+    qmrestore /root/backup/vzdump-qemu-800-2026_12_02-23_35_29.vma.zst 800
+
+    恢复会:
+      - 从备份读入 qemu-server.conf (name/CPU/内存/网卡/IP/cloud-init 全部保留)
+      - 创建新 LV 并写入磁盘数据
+      - 保留 guest identity (smbios uuid / vmgenid)
+
+3. 验证配置
+    qm list
+    qm config 100
+    qm config 800
+    检查 name、scsi0、ipconfig0、memory 等关键项与备份前一致。
+
+4. 启动
+    qm start 100
+    qm start 800
+    qm list                               # 两台都应 running
+
+5. 网络验证
+    ping -c 2 192.168.5.251               # lb 静态 IP
+    ssh root@192.168.5.251                # 密码 root
+    arp -an | grep bc:24:11:ec:25:51      # win10 为 DHCP, 按 MAC 找 IP (本次为 .182)
+
+
+三、踩过的坑 (务必避免)
+
+1. 不要用管道截断 restore 输出
+    错误做法: qmrestore ... | head -60
+    后果: head 退出导致 SSH 断开, restore 进程被中断, 留下残缺 VM 和 lock: create
+    正确做法: qmrestore ... > /tmp/restore.log 2>&1; tail -20 /tmp/restore.log
+
+2. 中断后清理残缺 VM
+    qm unlock 100                         # 先解锁, 否则 destroy 报 "VM is locked (create)"
+    qm destroy 100 --purge
+    qm list                               # 确认 vmid 空闲后再 restore
+
+3. 残留的 unused 磁盘卷
+    日志出现 "add unreferenced volume ... as 'unused0'" 说明有旧卷没被引用 (来自中断残留)
+    清理:
+      qm disk unlink 100 --idlist unused0 --force
+      sed -i "/^unused0:/d" /etc/pve/qemu-server/100.conf   # 此版本 unlink 后配置行可能残留
+      lvs -o lv_name,lv_size | grep vm-100                  # 确认只剩 scsi0 指向的卷
+
+4. 备份文件混进 ISO 目录
+    .vma.zst 放在 /var/lib/vz/template/iso 后, PVE Web 界面的 ISO 下拉列表会显示它们
+    别选错。恢复完成后可把它们移回 /var/lib/vz/dump 或删除。
+
+5. 重装后 SSH 密码变更
+    本次 root 密码由 root 改为 admin123, 自动化脚本里的 sshpass 要同步更新。
+
+6. Terraform state 失效
+    重装前 state 有 5 条记录 (lb + 四台 k3s)。重装后:
+      - 四台 k3s 不要了: 从 variables.tf 的 var.clusters 删除条目
+      - lb 要纳管: terraform state rm proxmox_virtual_environment_vm.lb 后重新 import
+        或直接使用 qm/Web 管理, 不再用 terraform
+
+
+四、本次结果 (2026-12-03)
+
+  备份: 旧 HDD (WDC WD5000LPVX 5400rpm) 上的 VM 100/800 已备份并下载
+  换盘: SSD (Dahua C800 477G), 重装 PVE 8.x, root 49G, data 400G
+  恢复: VM 100(lb) 和 VM 800(windows10ltsc) 均已恢复并 running
+  验证: lb SSH 可登录, win10 MAC bc:24:11:ec:25:51 在线
+  ISO: 新 PVE 上 /var/lib/vz/template/iso 当前为空, 用户称已上传两个, 需复核

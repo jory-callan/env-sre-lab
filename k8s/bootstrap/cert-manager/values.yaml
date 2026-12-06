@@ -1,0 +1,25 @@
+# cert-manager Helm values
+crds:
+  enabled: true
+replicaCount: 1
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    cpu: 200m
+    memory: 128Mi
+
+# Gateway API 集成：允许 Envoy Gateway 的 Gateway 通过
+# cert-manager.io/cluster-issuer 注解自动签发 listener 证书
+config:
+  enableGatewayAPI: true
+
+# 监控（首选方案）: chart 原生 ServiceMonitor，覆盖 controller / cainjector / webhook
+# 依赖 Prometheus Operator CRD；install.sh 检测到 CRD 时会自动 --set 开启
+# 开启后不要再 apply service-monitor.yaml，否则重复采集
+prometheus:
+  servicemonitor:
+    enabled: false
+    interval: 30s
+    scrapeTimeout: 10s

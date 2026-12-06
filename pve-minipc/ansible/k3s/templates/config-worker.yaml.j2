@@ -1,0 +1,6 @@
+# 由 ansible 管理 (k3s agent / worker) - 重新跑 playbook 会覆盖
+# server / token 从 master 取, 写入 config.yaml (比命令行传环境变量更干净)
+server: https://{{ master_ip }}:6443
+token: "{{ k3s_token }}"
+node-ip: "{{ ansible_host }}"
+node-name: "{{ inventory_hostname }}"

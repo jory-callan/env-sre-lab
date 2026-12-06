@@ -1,0 +1,29 @@
+# editor files
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+.idea
+
+# ai tools
+.claude
+.codex
+.pi
+.hermes
+.workbuddy
+.trae
+
+# macos
+.Ds_Store
+
+# data
+data
+
+# logs
+logs
+log
+*.log
+
+# bin
+helm
+*.tgz
+!helm-chart-*.tgz

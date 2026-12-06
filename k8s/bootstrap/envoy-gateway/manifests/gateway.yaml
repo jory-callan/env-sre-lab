@@ -1,0 +1,37 @@
+# HTTP + HTTPS 通配 listener。
+# gw-tls 由 cert-manager 的 Gateway API 集成按 listener 签发；没有 cert-manager 时
+# 需手动创建同名 TLS Secret，否则 https listener 无法 Programmed。
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: gw
+  namespace: infra-gateway
+  annotations:
+    cert-manager.io/cluster-issuer: internal-ca
+spec:
+  gatewayClassName: eg
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: default
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 80
+      allowedRoutes:
+        namespaces:
+          from: All
+    - name: https
+      protocol: HTTPS
+      port: 443
+      hostname: "*.demo.internal"
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - group: ""
+            kind: Secret
+            name: gw-tls
+      allowedRoutes:
+        namespaces:
+          from: All

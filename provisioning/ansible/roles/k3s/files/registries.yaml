@@ -1,0 +1,22 @@
+# K3s 镜像源配置
+# 私有 registry 代理，解决国内拉取镜像问题
+mirrors:
+  "docker.io":
+    endpoint:
+      - "http://192.168.5.103:20000/v2/docker"
+  "gcr.io":
+    endpoint:
+      - "http://192.168.5.103:20000/v2/gcr"
+  "ghcr.io":
+    endpoint:
+      - "http://192.168.5.103:20000/v2/ghcr"
+  "quay.io":
+    endpoint:
+      - "http://192.168.5.103:20000/v2/quay"
+  "registry.k8s.io":
+    endpoint:
+      - "http://192.168.5.103:20000/v2/k8s"
+configs:
+  "192.168.5.103:20000":
+    tls:
+      insecure_skip_verify: true

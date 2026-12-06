@@ -1,0 +1,27 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: minio-api
+  namespace: minio
+  annotations:
+    cert-manager.io/cluster-issuer: internal-ca
+    nginx.ingress.kubernetes.io/backend-protocol: HTTP
+    nginx.ingress.kubernetes.io/ssl-redirect: "false"  # 同时支持 HTTP + HTTPS
+    nginx.ingress.kubernetes.io/proxy-body-size: "0"  # S3 上传无限制
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - minio-api.demo.internal
+      secretName: minio-api-tls
+  rules:
+    - host: minio-api.demo.internal
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: minio  # S3 API service（operator 自动创建）
+                port:
+                  number: 80

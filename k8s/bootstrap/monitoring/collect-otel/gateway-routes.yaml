@@ -1,0 +1,37 @@
+# OTLP 对外入口：Gateway infra-gateway/gw，HTTPS listener *.demo.internal
+# 证书由 cert-manager internal-ca 通过 Gateway 的 gw-tls Secret 自动签发
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: otel-collector
+  namespace: monitoring
+spec:
+  parentRefs:
+    - name: gw
+      namespace: infra-gateway
+  hostnames:
+    - otel.demo.internal
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - name: otel-collector
+          port: 4318
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GRPCRoute
+metadata:
+  name: otel-collector
+  namespace: monitoring
+spec:
+  parentRefs:
+    - name: gw
+      namespace: infra-gateway
+  hostnames:
+    - otel-grpc.demo.internal
+  rules:
+    - backendRefs:
+        - name: otel-collector
+          port: 4317

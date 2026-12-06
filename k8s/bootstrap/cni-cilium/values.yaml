@@ -1,0 +1,63 @@
+# Cilium 1.20.4 values
+# 目标: k3s v1.36.5 单节点 (2C5G) -- CNI + kubeProxyReplacement + LB-IPAM/L2 + Hubble
+# 版本选择依据见 README 的「Cilium / Kubernetes 版本对应」一节
+
+# ---------- kube-proxy 替换 ----------
+kubeProxyReplacement: "true"
+# k3s 已通过 disable: [kube-proxy] 关掉内置 kube-proxy,
+# 此模式下 cilium 必须直连 API server, 不能走 kubernetes Service 的 ClusterIP。
+# 节点 IP 变更时这里要同步修改。
+k8sServiceHost: "192.168.5.200"
+k8sServicePort: "6443"
+
+# configmap 变更时自动滚动重启 agent
+# 默认 false 会导致 --lb/--ui 切换后运行态配置不生效
+rollOutCiliumPods: true
+
+# ---------- 数据面 ----------
+routingMode: native
+ipv4NativeRoutingCIDR: "10.42.0.0/16"
+autoDirectNodeRoutes: true
+bpf:
+  masquerade: true
+
+# ---------- CNI ----------
+# cni.confPath / binPath 用 chart 默认 (/etc/cni/net.d, /opt/cni/bin),
+# 与 k3s 生成 containerd 配置时的默认值一致, 无需覆盖
+cni:
+  exclusive: false
+
+# ---------- Pod IPAM ----------
+ipam:
+  mode: cluster-pool
+  operator:
+    clusterPoolIPv4PodCIDRList:
+      - "10.42.0.0/16"
+    clusterPoolIPv4MaskSize: 24
+
+# ---------- Service LB ----------
+# 默认不启用 Cilium LB-IPAM, LB 层交给外部实现 (未来使用 MetalLB)。
+# 需要时用 `bash install.sh --lb` 打开, 并会额外 apply lb-ipam.yaml。
+l2announcements:
+  enabled: false
+
+# ---------- Hubble ----------
+hubble:
+  enabled: true
+  relay:
+    enabled: true
+  # UI 默认不装, 需要时用 `bash install.sh --ui` 打开 (会同时 apply HTTPRoute)
+  ui:
+    enabled: false
+  metrics:
+    enabled:
+      - dns
+      - drop
+      - tcp
+      - flow
+      - icmp
+      - http
+
+# ---------- 资源 (2C5G 单节点) ----------
+operator:
+  replicas: 1

@@ -1,0 +1,64 @@
+---
+# 安装 k3s
+
+- name: 下载 k3s 安装脚本
+  get_url:
+    url: "https://rancher-mirror.rancher.cn/k3s/k3s-install.sh"
+    dest: /tmp/k3s-install.sh
+    mode: '0755'
+
+- name: 安装 k3s server
+  shell: |
+    INSTALL_K3S_VERSION="{{ k3s_version }}" \
+    INSTALL_K3S_MIRROR=cn \
+    INSTALL_K3S_SKIP_SELINUX_RPM=true \
+    sh /tmp/k3s-install.sh server
+  args:
+    creates: /usr/local/bin/k3s
+  environment:
+    INSTALL_K3S_VERSION: "{{ k3s_version }}"
+    INSTALL_K3S_MIRROR: "cn"
+    INSTALL_K3S_SKIP_SELINUX_RPM: "true"
+  when: k3s_role == 'server'
+
+- name: 安装 k3s agent
+  shell: |
+    INSTALL_K3S_VERSION="{{ k3s_version }}" \
+    INSTALL_K3S_MIRROR=cn \
+    INSTALL_K3S_SKIP_SELINUX_RPM=true \
+    sh /tmp/k3s-install.sh agent
+  args:
+    creates: /usr/local/bin/k3s
+  environment:
+    INSTALL_K3S_VERSION: "{{ k3s_version }}"
+    INSTALL_K3S_MIRROR: "cn"
+    INSTALL_K3S_SKIP_SELINUX_RPM: "true"
+  when: k3s_role == 'agent'
+
+- name: 等待 k3s 就绪（server）
+  shell: kubectl get nodes --no-headers 2>/dev/null | wc -l
+  register: node_count
+  retries: 30
+  delay: 5
+  until: node_count.stdout | int > 0
+  changed_when: false
+  when: k3s_role == 'server'
+
+# 仅在启用内置 CNI（flannel）时等节点 Ready。
+# 未启用时网络由外部 CNI 提供，节点在装上 CNI 之前必然 NotReady，
+# 硬等只会一路重试到超时失败，故跳过。
+# 启用时执行本步，保证 playbook 结束时集群是真正可调度的，
+# 而不是只等到 apiserver 起来。
+- name: 等待节点 Ready（仅启用内置 CNI 时）
+  shell: kubectl get nodes --no-headers 2>/dev/null | awk '{print $2}' | sort -u
+  register: k3s_node_status
+  retries: 30
+  delay: 5
+  until: k3s_node_status.stdout == 'Ready'
+  changed_when: false
+  when: k3s_role == 'server' and k3s_flannel_enabled | bool
+
+- name: 清理安装脚本
+  file:
+    path: /tmp/k3s-install.sh
+    state: absent

@@ -1,0 +1,199 @@
+# =============================================================================
+# install.yml - 装 k3s 集群 (master server -> worker agent join)
+# 用法: cd pve/ansible && ansible-playbook install.yml
+# 幂等: 重跑安全; 已装同版本跳过; 配置无变化不重启
+# =============================================================================
+
+# ----------------------------- master (server) ------------------------------
+- name: Install k3s master (server)
+  hosts: master
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Assert master group not empty
+      assert:
+        that: groups['master'] | length > 0
+        fail_msg: "inventory [master] 组为空, 先检查 hosts.ini"
+
+    - name: Create k3s config dirs
+      file:
+        path: "{{ item }}"
+        state: directory
+        mode: '0755'
+      loop:
+        - /etc/rancher/k3s
+        - /var/lib/rancher/k3s/agent/etc/containerd/config-v3.toml.d
+
+    - name: Deploy registries.yaml (zot mirror)
+      copy:
+        src: files/registries.yaml
+        dest: /etc/rancher/k3s/registries.yaml
+        mode: '0644'
+      notify: restart k3s
+
+    # - name: Deploy containerd pull-fix
+    #   copy:
+    #     src: files/99-pull-fix.toml
+    #     dest: /var/lib/rancher/k3s/agent/etc/containerd/config-v3.toml.d/99-pull-fix.toml
+    #     mode: '0644'
+    #   notify: restart k3s
+
+    - name: Deploy master config.yaml
+      template:
+        src: templates/config-master.yaml.j2
+        dest: /etc/rancher/k3s/config.yaml
+        mode: '0644'
+      notify: restart k3s
+
+    - name: Check installed k3s version
+      command: k3s --version
+      register: k3s_ver
+      changed_when: false
+      failed_when: false
+
+    - name: Install k3s server (v1.36.5+k3s1, cn mirror)
+      shell: |
+        curl -fsSL https://rancher-mirror.rancher.cn/k3s/k3s-install.sh | \
+        INSTALL_K3S_MIRROR=cn INSTALL_K3S_VERSION=v1.36.5+k3s1 sh -s - server
+      when: k3s_ver.rc != 0 or 'v1.36.5+k3s1' not in k3s_ver.stdout
+
+    - name: Wait for master node Ready
+      command: >
+        kubectl --kubeconfig /etc/rancher/k3s/k3s.yaml
+        get node {{ inventory_hostname }}
+        -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}'
+      register: master_ready
+      until: master_ready.stdout == 'True'
+      retries: 30
+      delay: 10
+      changed_when: false
+
+    - name: Read k3s node-token
+      command: cat /var/lib/rancher/k3s/server/node-token
+      register: k3s_token_raw
+      changed_when: false
+
+    - name: Publish k3s node-token (workers read via hostvars)
+      set_fact:
+        k3s_node_token: "{{ k3s_token_raw.stdout | trim }}"
+
+    # ---- 控制平面常用工具 (只装 master / server) ----
+    - name: Install etcd-client (etcdctl)
+      apt:
+        name: etcd-client
+        state: present
+        update_cache: true
+
+    - name: Write etcdctl env for k3s embedded etcd
+      copy:
+        dest: /etc/profile.d/etcdctl.sh
+        mode: '0644'
+        content: |
+          # k3s 内置 etcd 的 etcdctl 环境 (root 登录后生效)
+          export ETCDCTL_API=3
+          export ETCDCTL_ENDPOINTS=https://127.0.0.1:2379
+          export ETCDCTL_CACERT=/var/lib/rancher/k3s/server/tls/etcd/server-ca.crt
+          export ETCDCTL_CERT=/var/lib/rancher/k3s/server/tls/etcd/server-client.crt
+          export ETCDCTL_KEY=/var/lib/rancher/k3s/server/tls/etcd/server-client.key
+
+    - name: Check helm version
+      command: helm version --short
+      register: helm_ver
+      changed_when: false
+      failed_when: false
+
+    - name: Install helm v4.3.1
+      shell: |
+        set -e
+        arch=$(dpkg --print-architecture)
+        tmp=$(mktemp -d)
+        curl -fsSL "https://mirrors.huaweicloud.com/helm/v4.3.1/helm-v4.3.1-linux-${arch}.tar.gz" -o "${tmp}/helm.tgz"
+        tar -xzf "${tmp}/helm.tgz" -C "${tmp}"
+        install -m 0755 "${tmp}/linux-${arch}/helm" /usr/local/bin/helm
+        rm -rf "${tmp}"
+      when: helm_ver.rc != 0 or 'v4.3.1' not in helm_ver.stdout
+
+  handlers:
+    - name: restart k3s
+      command: systemctl is-active --quiet k3s && systemctl restart k3s
+      changed_when: false
+      failed_when: false
+
+# ----------------------------- worker (agent) -------------------------------
+- name: Install k3s workers (agent)
+  hosts: worker
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Assert master ready and token available
+      assert:
+        that:
+          - groups['master'] | length > 0
+          - hostvars[groups['master'][0]]['k3s_node_token'] is defined
+          - hostvars[groups['master'][0]]['k3s_node_token'] | length > 0
+        fail_msg: "master 未就绪或未取到 k3s_node_token, master play 必须先成功跑完"
+
+    - name: Resolve master ip and token from master hostvars
+      set_fact:
+        master_ip: "{{ hostvars[groups['master'][0]]['ansible_host'] }}"
+        k3s_token: "{{ hostvars[groups['master'][0]]['k3s_node_token'] }}"
+
+    - name: Create k3s config dirs
+      file:
+        path: "{{ item }}"
+        state: directory
+        mode: '0755'
+      loop:
+        - /etc/rancher/k3s
+        - /var/lib/rancher/k3s/agent/etc/containerd/config-v3.toml.d
+
+    - name: Deploy registries.yaml (zot mirror)
+      copy:
+        src: files/registries.yaml
+        dest: /etc/rancher/k3s/registries.yaml
+        mode: '0644'
+      notify: restart k3s-agent
+
+    - name: Deploy containerd pull-fix
+      copy:
+        src: files/99-pull-fix.toml
+        dest: /var/lib/rancher/k3s/agent/etc/containerd/config-v3.toml.d/99-pull-fix.toml
+        mode: '0644'
+      notify: restart k3s-agent
+
+    - name: Deploy worker config.yaml
+      template:
+        src: templates/config-worker.yaml.j2
+        dest: /etc/rancher/k3s/config.yaml
+        mode: '0600'
+      notify: restart k3s-agent
+
+    - name: Check installed k3s version
+      command: k3s --version
+      register: k3s_ver
+      changed_when: false
+      failed_when: false
+
+    - name: Install k3s agent (v1.36.5+k3s1, cn mirror)
+      shell: |
+        curl -fsSL https://rancher-mirror.rancher.cn/k3s/k3s-install.sh | \
+        INSTALL_K3S_MIRROR=cn INSTALL_K3S_VERSION=v1.36.5+k3s1 sh -s - agent
+      when: k3s_ver.rc != 0 or 'v1.36.5+k3s1' not in k3s_ver.stdout
+
+    - name: Wait for worker join Ready (checked from master)
+      command: >
+        kubectl --kubeconfig /etc/rancher/k3s/k3s.yaml
+        get node {{ inventory_hostname }}
+        -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}'
+      delegate_to: "{{ groups['master'][0] }}"
+      register: worker_ready
+      until: worker_ready.stdout == 'True'
+      retries: 40
+      delay: 15
+      changed_when: false
+
+  handlers:
+    - name: restart k3s-agent
+      command: systemctl is-active --quiet k3s-agent && systemctl restart k3s-agent
+      changed_when: false
+      failed_when: false

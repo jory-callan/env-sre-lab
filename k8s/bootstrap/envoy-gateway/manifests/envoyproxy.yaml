@@ -1,0 +1,23 @@
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: default
+  namespace: infra-gateway
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        type: LoadBalancer          # 当前由 MetalLB 分配 VIP，无需云 LB 注解
+        # 保留真实客户端源 IP（不做 SNAT）；多节点时 VIP 只在有本地 endpoint 的节点通告
+        externalTrafficPolicy: Local
+      # 每个节点一个 Envoy：多节点下保证承接 VIP 的节点一定有本地 endpoint，
+      # 配合 Local 保留真实客户端 IP，节点故障时 VIP 自动切换
+      envoyDaemonSet:
+        container:
+          # 镜像必须写在这里：Gateway 通过 infrastructure.parametersRef 引用本 CR 后，
+          # chart 的 global.images.envoyProxy.image 不会生效。
+          image: docker.io/envoyproxy/envoy:v1.39.5
+          resources:
+            requests: { cpu: 50m, memory: 128Mi }
+            limits:   { cpu: 500m, memory: 512Mi }

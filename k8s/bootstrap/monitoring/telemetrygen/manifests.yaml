@@ -1,0 +1,108 @@
+# telemetrygen — 测试数据生成器（仅 logs / traces）
+# 用途：稳定产生少量 OTLP 数据，便于对比 OpenObserve 与 SigNoz 的查询体验。
+# 数据流向：telemetrygen -> otel-collector:4317 -> VictoriaLogs/VictoriaTraces + OpenObserve + SigNoz
+# 速率：日志合计 2 条/秒（INFO 1.5 + ERROR 0.5），trace 0.2 条/秒（每条 3 个 child span）
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: telemetrygen-logs
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/name: telemetrygen
+    app.kubernetes.io/component: logs
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: telemetrygen
+      app.kubernetes.io/component: logs
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: telemetrygen
+        app.kubernetes.io/component: logs
+    spec:
+      containers:
+        - name: info
+          image: ghcr.io/open-telemetry/opentelemetry-collector-contrib/telemetrygen:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - logs
+            - --otlp-endpoint=otel-collector.monitoring.svc.cluster.local:4317
+            - --otlp-insecure
+            - --duration=inf
+            - --rate=1.5
+            - --service=demo-order
+            - --severity-text=INFO
+            - --body=demo order created
+            - --otlp-attributes=deployment.environment="lab"
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+        - name: error
+          image: ghcr.io/open-telemetry/opentelemetry-collector-contrib/telemetrygen:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - logs
+            - --otlp-endpoint=otel-collector.monitoring.svc.cluster.local:4317
+            - --otlp-insecure
+            - --duration=inf
+            - --rate=0.5
+            - --service=demo-payment
+            - --severity-text=ERROR
+            - --body=demo payment failed
+            - --otlp-attributes=deployment.environment="lab"
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: telemetrygen-traces
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/name: telemetrygen
+    app.kubernetes.io/component: traces
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: telemetrygen
+      app.kubernetes.io/component: traces
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: telemetrygen
+        app.kubernetes.io/component: traces
+    spec:
+      containers:
+        - name: traces
+          image: ghcr.io/open-telemetry/opentelemetry-collector-contrib/telemetrygen:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - traces
+            - --otlp-endpoint=otel-collector.monitoring.svc.cluster.local:4317
+            - --otlp-insecure
+            - --duration=inf
+            - --rate=0.2
+            - --service=demo-order
+            - --child-spans=3
+            - --span-duration=50ms
+            - --otlp-attributes=deployment.environment="lab"
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi

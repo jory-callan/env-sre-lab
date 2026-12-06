@@ -1,0 +1,139 @@
+# K3s Server 配置（生产优化）
+#
+# 动态值由 Ansible 自动注入:
+# 占位符说明:
+#   __CHANGEME_TOKEN__          → k3s_token
+#   __CHANGEME_DATA_DIR__       → k3s_data_dir
+#   __CHANGEME_CLUSTER_INIT__   → 首节点 cluster-init: true，其余 false
+#   __CHANGEME_SERVER_URL__     → 加入节点 server: https://首节点主机名:6443
+#   __CHANGEME_TLS_SAN_IPS__        → 所有 server 节点 IP（自动注入）
+#   __CHANGEME_TLS_SAN_HOSTNAMES__  → 所有 server 节点 hostname（自动注入）
+#   __CHANGEME_TLS_SAN_EXTRA__      → 用户自定义额外 SAN（自动注入，数组）
+#   __CHANGEME_FLANNEL_BACKEND__    → none / vxlan（由 k3s_enable_flannel 决定）
+
+# ==============================================
+# 基本配置
+# ==============================================
+
+# 集群初始化（首节点 true，加入节点 false + server URL）
+# __CHANGEME_CLUSTER_INIT__
+# __CHANGEME_SERVER_URL__
+
+# 集群认证 token（由 Ansible 注入）
+token: "__CHANGEME_TOKEN__"
+
+# 数据目录（建议放在独立数据盘）
+data-dir: "__CHANGEME_DATA_DIR__"
+
+# ==============================================
+# 禁用内置组件
+# ==============================================
+
+disable:
+  - traefik                    # 使用 ingress-nginx
+  - servicelb                  # 使用 MetalLB
+  - network-policy             # 禁用内置网络策略（Cilium 接管）
+
+# 网络插件后端（由 Ansible 注入，见 hosts.ini 的 k3s_enable_flannel）
+#   none  → 不启用内置 CNI，网络交给外部 CNI（如 Cilium）
+#   vxlan → 启用 k3s 内置 flannel，开箱即用
+flannel-backend: __CHANGEME_FLANNEL_BACKEND__
+# disable-kube-proxy: true       # 禁用 K3s 自带 kube-proxy 。 使用 cilium eBPF
+
+# ==============================================
+# 镜像仓库
+# ==============================================
+
+system-default-registry: "registry.cn-hangzhou.aliyuncs.com"
+
+# ==============================================
+# TLS SAN（DNS 名称 + 自动注入的节点 IP）
+# ==============================================
+
+tls-san:
+  - "k3s-server"
+  - "kubernetes"
+  - "kubernetes.default"
+  - "kubernetes.default.svc"
+  - "kubernetes.default.svc.cluster.local"
+  # __CHANGEME_TLS_SAN_IPS__        ← 所有 server 节点 IP（自动注入）
+  # __CHANGEME_TLS_SAN_HOSTNAMES__  ← 所有 server 节点 hostname（自动注入）
+  # __CHANGEME_TLS_SAN_EXTRA__      ← 用户自定义额外 SAN（自动注入）
+
+# ==============================================
+# Kubelet 配置（日志轮转 / GC / 资源预留）
+# ==============================================
+
+kubelet-arg:
+  # 容器日志限制（防止日志占满磁盘）
+  - "container-log-max-size=50Mi"
+  - "container-log-max-files=3"
+
+  # 镜像垃圾回收
+  - "image-gc-high-threshold=75"
+  - "image-gc-low-threshold=65"
+
+  # 镜像拉取
+  - "serialize-image-pulls=false"
+
+  # 资源预留（2C8G 环境，根据实际资源调整）
+  - "system-reserved=cpu=500m,memory=1Gi,ephemeral-storage=5Gi"
+  - "kube-reserved=cpu=500m,memory=1Gi,ephemeral-storage=5Gi"
+
+  # 驱逐策略
+  - "eviction-hard=nodefs.available<15%,imagefs.available<15%"
+
+  # Pod 限制
+  - "max-pods=110"
+
+# ==============================================
+# ETCD 配置
+# ==============================================
+
+# 自动快照
+etcd-snapshot-schedule-cron: "0 */6 * * *"
+etcd-snapshot-retention: 30
+etcd-snapshot-dir: "__CHANGEME_DATA_DIR__/snapshots"
+
+# ETCD 性能参数
+etcd-arg:
+  - "auto-compaction-mode=periodic"
+  - "auto-compaction-retention=1h"
+  - "quota-backend-bytes=8589934592"
+  - "heartbeat-interval=100"
+  - "election-timeout=1000"
+  - "snapshot-count=100000"
+
+# ==============================================
+# API Server 配置
+# ==============================================
+
+kube-apiserver-arg:
+  - "max-requests-inflight=3000"
+  - "max-mutating-requests-inflight=1000"
+  - "event-ttl=24h"
+  - "enable-admission-plugins=NodeRestriction"
+  - "service-node-port-range=30000-32767"
+  - "request-timeout=1m"
+
+# ==============================================
+# Controller Manager 配置
+# ==============================================
+
+kube-controller-manager-arg:
+  - "node-monitor-period=5s"
+  - "node-monitor-grace-period=40s"
+  - "terminated-pod-gc-threshold=1000"
+
+# ==============================================
+# 安全配置
+# ==============================================
+
+# Secrets 加密
+secrets-encryption: true
+
+# 保护内核默认值
+protect-kernel-defaults: true
+
+# kubeconfig 权限
+write-kubeconfig-mode: "600"

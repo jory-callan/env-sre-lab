@@ -1,0 +1,71 @@
+# 内网 PKI: demo.internal
+# CA 链: selfsigned-bootstrap → internal-root-ca(Secret: internal-root-ca-secret) → internal-ca
+# 应用 Ingress 通过 annotation cert-manager.io/cluster-issuer: internal-ca 自动签发
+
+---
+# 1. 引导用自签 Issuer（只用于签 root CA）
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: selfsigned-bootstrap
+spec:
+  selfSigned: {}
+
+---
+# 2. 根 CA（10 年）
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: internal-root-ca
+  namespace: cert-manager
+spec:
+  isCA: true
+  commonName: demo.internal Root CA
+  secretName: internal-root-ca-secret
+  duration: 87600h
+  renewBefore: 8760h
+  subject:
+    organizations:
+      - demo.internal
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  issuerRef:
+    name: selfsigned-bootstrap
+    kind: ClusterIssuer
+    group: cert-manager.io
+
+---
+# 3. 叶子签发 Issuer（集群级，供所有 namespace 引用）
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: internal-ca
+spec:
+  ca:
+    secretName: internal-root-ca-secret
+
+---
+# 4. 泛域名证书 *.demo.internal（90 天）
+#    Ingress 直接引用 secret wildcard-demo-internal-tls，或使用 internal-ca 自动签发
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: wildcard-demo-internal
+  namespace: cert-manager
+spec:
+  secretName: wildcard-demo-internal-tls
+  duration: 2160h      # 90 天
+  renewBefore: 720h    # 到期前 30 天续期
+  dnsNames:
+    - "*.demo.internal"
+    - "demo.internal"  # 泛域名不覆盖裸域，按需保留
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  issuerRef:
+    name: internal-ca
+    kind: ClusterIssuer
+    group: cert-manager.io

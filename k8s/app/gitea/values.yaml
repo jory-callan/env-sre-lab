@@ -1,0 +1,64 @@
+# Gitea chart values
+image:
+  registry: docker.io
+  repository: gitea/gitea
+  tag: 1.27.0          # rootless: true 会让 chart 自动拼成 1.27.0-rootless
+  rootless: true
+
+gitea:
+  admin:
+    username: admin
+    password: admin123
+    email: admin@shared.internal
+  config:
+    server:
+      DOMAIN: gitea.shared.internal
+      ROOT_URL: http://gitea.shared.internal/
+      SSH_DOMAIN: gitea.shared.internal
+      SSH_PORT: 30022
+      SSH_LISTEN_PORT: 2222   # rootless 镜像监听 2222
+
+service:
+  http:
+    type: NodePort
+    port: 3000
+    nodePort: 30080
+  ssh:
+    type: NodePort
+    port: 22
+    nodePort: 30022
+
+persistence:
+  enabled: true
+  storageClass: local-path
+  size: 10Gi
+
+postgresql:
+  enabled: true
+  global:
+    postgresql:
+      auth:
+        username: gitea
+        password: gitea
+        database: gitea
+  primary:
+    persistence:
+      storageClass: local-path
+      size: 10Gi
+
+valkey:
+  enabled: true
+  architecture: standalone
+  global:
+    valkey:
+      password: gitea-valkey
+  primary:
+    persistence:
+      storageClass: local-path
+      size: 2Gi
+
+# chart 默认开启 HA 变体，与上面的单机版互斥，必须显式关闭
+valkey-cluster:
+  enabled: false
+postgresql-ha:
+  enabled: false

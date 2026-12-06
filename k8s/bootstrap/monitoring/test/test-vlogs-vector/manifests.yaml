@@ -1,0 +1,173 @@
+# ── 采集链路 E：Vector → VLSingle（HTTP jsonline）──────────
+# Vector v0.61.0；只采集 K8s 容器日志；缓冲 emptyDir；删命名空间即清理。
+# Vector 没有 VictoriaLogs 原生 sink，这里使用 VL 原生 JSON stream API
+# （http sink + /insert/jsonline），stream 字段通过 URI 参数显式指定。
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: test-vlogs-vector
+---
+apiVersion: operator.victoriametrics.com/v1
+kind: VLSingle
+metadata:
+  name: test-vlsingle
+  namespace: test-vlogs-vector
+spec:
+  image:
+    tag: v1.53.0
+  retentionPeriod: 1d
+  replicaCount: 1
+  resources:
+    requests:
+      cpu: 20m
+      memory: 128Mi
+  storage:
+    accessModes:
+      - ReadWriteOnce
+    resources:
+      requests:
+        storage: 2Gi
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: test-vector
+  namespace: test-vlogs-vector
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: test-vector
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "namespaces", "nodes"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: test-vector
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: test-vector
+subjects:
+  - kind: ServiceAccount
+    name: test-vector
+    namespace: test-vlogs-vector
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: test-vector
+  namespace: test-vlogs-vector
+data:
+  vector.toml: |
+    data_dir = "/var/lib/vector"
+
+    [api]
+    enabled = true
+    address = "0.0.0.0:8686"
+
+    [sources.k8s]
+    type = "kubernetes_logs"
+    self_node_name = "${VECTOR_SELF_NODE_NAME}"
+
+    [transforms.add_meta]
+    type = "remap"
+    inputs = ["k8s"]
+    source = '''
+      .log_source = "container"
+    '''
+
+    [sinks.vlogs]
+    type = "http"
+    inputs = ["add_meta"]
+    uri = "http://vlsingle-test-vlsingle.test-vlogs-vector.svc.cluster.local:9428/insert/jsonline?_stream_fields=kubernetes.pod_name,kubernetes.pod_namespace,kubernetes.container_name&_msg_field=message&_time_field=timestamp"
+    compression = "gzip"
+    encoding.codec = "json"
+    framing.method = "newline_delimited"
+    healthcheck.enabled = false
+    batch.max_bytes = 1048576
+    request.retry_max_duration_secs = 300
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: test-vector
+  namespace: test-vlogs-vector
+spec:
+  selector:
+    matchLabels:
+      app: test-vector
+  template:
+    metadata:
+      labels:
+        app: test-vector
+    spec:
+      serviceAccountName: test-vector
+      tolerations:
+        - operator: Exists
+      containers:
+        - name: vector
+          image: docker.io/timberio/vector:0.61.0-debian
+          imagePullPolicy: IfNotPresent
+          # 镜像默认加载 /etc/vector/vector.yaml，这里显式指定 TOML 配置
+          args:
+            - --config
+            - /etc/vector/vector.toml
+          env:
+            - name: VECTOR_SELF_NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/vector/vector.toml
+              subPath: vector.toml
+              readOnly: true
+            - name: varlogpods
+              mountPath: /var/log/pods
+              readOnly: true
+            - name: data
+              mountPath: /var/lib/vector
+      volumes:
+        - name: config
+          configMap:
+            name: test-vector
+        - name: varlogpods
+          hostPath:
+            path: /var/log/pods
+            type: Directory
+        - name: data
+          emptyDir: {}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: test-vlsingle
+  namespace: test-vlogs-vector
+spec:
+  hostnames:
+    - test-vlogs-vector.demo.internal
+  parentRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: gw
+      namespace: infra-gateway
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - kind: Service
+          name: vlsingle-test-vlsingle
+          port: 9428

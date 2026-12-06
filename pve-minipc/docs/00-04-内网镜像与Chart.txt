@@ -1,0 +1,24 @@
+内网镜像与 Chart 获取通用规则
+说明: 去环境化, 适用于离线/半离线 Kubernetes 平台
+
+1. Chart 与镜像分离:
+   chart 走 OCI registry, 镜像走 container registry mirror
+   不要为适配内网往 values 里硬编码全局 registry 前缀
+
+2. 冷缓存:
+   pull-through 缓存首次拉取是分钟级
+   ContainerCreating 持续数分钟不等于是故障, 先看 events
+
+3. 部署前校验:
+   先用仓库 API 或 helm pull / docker manifest 验证 tag 存在
+   不要等控制器报错才发现缺件
+
+4. HTTP registry:
+   push 与 pull 都显式开启 plain-http 参数
+   否则默认走 TLS, 报 server gave HTTP response to HTTPS client
+
+5. 版本固定:
+   chart 与镜像都使用不可变 tag, 便于回滚与复现
+
+6. 新增组件检查清单:
+   chart 已推 -> 镜像 tag 存在 -> 拉取凭据已建 -> Application 已加

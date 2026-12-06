@@ -1,0 +1,49 @@
+# =============================================================================
+# terraform-auth.yml - 创建 Terraform 用的 PVE 用户与 API token
+# 用法: cd pve-minipc/ansible/pve && ansible-playbook -i inventory.ini terraform-auth.yml
+# 幂等: 用户/权限/token 已存在则跳过; token 明文仅生成时打印一次, 需写入
+#       terraform/terraform.tfvars 的 pve_api_token (格式 user@realm!tokenid=secret)
+# 权限: Administrator (命名空间 /, propagate) - bpg/proxmox 建 VM 需要 Sys.Modify, PVEAdmin 不含
+# =============================================================================
+- name: Ensure Terraform API user and token on PVE
+  hosts: pve
+  gather_facts: false
+  become: true
+  vars:
+    tf_user: terraform-prov@pve
+    tf_token_id: terraform-token
+
+  tasks:
+    - name: Check terraform user exists
+      command: pveum user list --output-format=json
+      register: pve_users
+      changed_when: false
+
+    - name: Create terraform user
+      command: pveum user add "{{ tf_user }}" --comment "Terraform provider"
+      when: tf_user not in (pve_users.stdout | from_json | map(attribute='userid') | list)
+
+    - name: Grant Administrator to terraform user
+      command: pveum acl modify / --roles Administrator --users "{{ tf_user }}"
+      # bpg/proxmox 建 VM 需 Sys.Modify, PVEAdmin 不含该权限
+      # acl modify 幂等：重复执行结果一致
+
+    - name: Check token exists
+      command: pveum user token list "{{ tf_user }}" --output-format=json
+      register: pve_tokens
+      changed_when: false
+
+    - name: Create API token (privsep=0, inherits PVEAdmin)
+      command: pveum user token add "{{ tf_user }}" "{{ tf_token_id }}" --privsep 0 --output-format=json
+      register: token_out
+      when: tf_token_id not in (pve_tokens.stdout | from_json | map(attribute='tokenid') | list)
+
+    - name: Show API token value (save now, cannot be retrieved later)
+      debug:
+        msg: "API_TOKEN={{ tf_user }}!{{ tf_token_id }}={{ (token_out.stdout | from_json).value }}"
+      when: token_out is changed
+
+    - name: Report if token already exists
+      debug:
+        msg: "token {{ tf_token_id }} already exists; secret is not retrievable, keep terraform.tfvars in sync"
+      when: token_out is skipped

@@ -1,0 +1,172 @@
+# ── Vector Helm values ────────────────────────────────────
+# 角色：Agent（DaemonSet），默认采集范围与 collect-fluent-bit 一致：
+#   1) 所有节点容器日志        /var/log/pods（kubernetes_logs 自动补 k8s 元数据）
+#   2) 节点系统日志            /var/log/{syslog,kern.log,auth.log,dmesg}
+#   3) systemd journal         k3s / containerd / ssh / cron 等关键 unit
+# 直写 VictoriaLogs 原生 /insert/jsonline（Vector 没有 VL 原生 sink）。
+
+role: "Agent"
+fullnameOverride: "vector"
+
+image:
+  repository: docker.io/timberio/vector
+  tag: "0.61.0-debian"
+  pullPolicy: IfNotPresent
+
+# 采集所有节点，包括带污点的控制面
+tolerations:
+  - operator: Exists
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 128Mi
+  limits:
+    cpu: 500m
+    memory: 512Mi
+
+env:
+  - name: VECTOR_SELF_NODE_NAME
+    valueFrom:
+      fieldRef:
+        fieldPath: spec.nodeName
+
+# customConfig 不会继承 chart 默认探针配置，显式使用 gRPC 探针
+livenessProbe:
+  grpc:
+    port: 8686
+readinessProbe:
+  grpc:
+    port: 8686
+startupProbe:
+  grpc:
+    port: 8686
+
+# chart 默认已挂载 /var/log、/var/lib（只读）与 /proc、/sys
+# 这里额外挂 journal 和 Vector 数据目录
+extraVolumes:
+  - name: vector-journal
+    hostPath:
+      path: /run/log/journal
+      type: Directory
+  - name: vector-data
+    hostPath:
+      path: /var/lib/vector
+      type: DirectoryOrCreate
+
+extraVolumeMounts:
+  - name: vector-journal
+    mountPath: /run/log/journal
+    readOnly: true
+  - name: vector-data
+    mountPath: /var/lib/vector
+
+customConfig:
+  data_dir: /var/lib/vector
+
+  # chart 的健康探针依赖 Vector API
+  api:
+    enabled: true
+    address: 0.0.0.0:8686
+
+  # ── 1. 容器日志（kubernetes_logs 自动补 kubernetes.*）──
+  sources:
+    k8s:
+      type: kubernetes_logs
+      self_node_name: ${VECTOR_SELF_NODE_NAME}
+
+    # ── 2. 节点文件日志 ─────────────────────────────────
+    node:
+      type: file
+      include:
+        - /var/log/syslog
+        - /var/log/kern.log
+        - /var/log/auth.log
+        - /var/log/dmesg
+      read_from: end
+
+    # ── 3. systemd journal（关键 unit）──────────────────
+    journal:
+      type: journald
+      include_units:
+        - k3s
+        - containerd
+        - ssh
+        - cron
+        - systemd-journald
+        - systemd-logind
+        - systemd-networkd
+        - snapd
+        - chrony
+        - ufw
+      since_now: true
+
+  transforms:
+    k8s_meta:
+      type: remap
+      inputs:
+        - k8s
+      source: |
+        .log_source = "container"
+
+    node_meta:
+      type: remap
+      inputs:
+        - node
+      source: |
+        .log_source = "node"
+
+    journal_meta:
+      type: remap
+      inputs:
+        - journal
+      source: |
+        .log_source = "systemd"
+        .unit = to_string(._SYSTEMD_UNIT) ?? "unknown"
+
+  # ── 写入 VictoriaLogs 原生 jsonline ────────────────────
+  sinks:
+    vlogs_k8s:
+      type: http
+      inputs:
+        - k8s_meta
+      uri: "http://vlsingle-monitoring.monitoring.svc.cluster.local:9428/insert/jsonline?_stream_fields=kubernetes.pod_name,kubernetes.pod_namespace,kubernetes.container_name&_msg_field=message&_time_field=timestamp"
+      compression: gzip
+      encoding:
+        codec: json
+      framing:
+        method: newline_delimited
+      healthcheck:
+        enabled: false
+      request:
+        retry_max_duration_secs: 300
+
+    vlogs_node:
+      type: http
+      inputs:
+        - node_meta
+      uri: "http://vlsingle-monitoring.monitoring.svc.cluster.local:9428/insert/jsonline?_stream_fields=file&_msg_field=message&_time_field=timestamp"
+      compression: gzip
+      encoding:
+        codec: json
+      framing:
+        method: newline_delimited
+      healthcheck:
+        enabled: false
+      request:
+        retry_max_duration_secs: 300
+
+    vlogs_journal:
+      type: http
+      inputs:
+        - journal_meta
+      uri: "http://vlsingle-monitoring.monitoring.svc.cluster.local:9428/insert/jsonline?_stream_fields=unit&_msg_field=message&_time_field=timestamp"
+      compression: gzip
+      encoding:
+        codec: json
+      framing:
+        method: newline_delimited
+      healthcheck:
+        enabled: false
+      request:
+        retry_max_duration_secs: 300

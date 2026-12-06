@@ -1,0 +1,207 @@
+pve-minipc 通用操作手册
+最后更新 2026-12-01
+说明: 本手册提炼自 pve/ 测试目录的实测文档, 去掉已销毁测试集群的业务细节, 只保留与业务无关、可复用的方法论和命令模式。建集群/做模板/滚动替换时对照使用, 避免重踩坑。
+      命令前缀 [Mac] = 本机执行  [PVE] = PVE 宿主机执行  [VM] = 模板 VM 内执行
+
+================================================================
+0. 环境速查 (摘自 PVE_status.txt)
+================================================================
+PVE 192.168.5.2 root/admin123 单节点 16vCPU 62GB
+vmbr0 192.168.5.0/24 网关 192.168.5.1 存储 local-lvm 337G
+模板 900 tpl-ubuntu-2404 / 901 tpl-ubuntu-2404-v2 (pve/ 测试目录制作 共享使用)
+zot mirror 192.168.5.103:20000 k3s 镜像走这里
+未来 4 集群 master: shared=10 dev=20 staging=30 prod=40
+LB VMID 100 4IP 192.168.5.251-254 已建 (详见 docs/11)
+
+连接:
+  PVE    sshpass -p admin123 ssh root@192.168.5.2
+  Terraform  cd pve-minipc/terraform && TF_CLI_CONFIG_FILE=.terraformrc terraform <plan|apply> -parallelism=1
+
+================================================================
+1. PVE API Token (给 Terraform 用)
+================================================================
+PVE 9.x 命令名与老版本不同, 注意:
+
+[PVE] 创建带独立密码的 API 用户 (可选, 实验可直接用 root)
+  pveum user add terraform-prov@pve --password <密码>
+
+[PVE] 给用户配管理员角色 (实验环境直接 PVEAdmin 最省事)
+  pveum acl modify / -user terraform-prov@pve -role PVEAdmin
+
+[PVE] 生成 token  [PVE 9.x 是 pveum user token add, 不是 pveum token add]
+  pveum user token add terraform-prov@pve terraform-token --privsep 0 --expire 0
+  输出里的 secret 只显示一次, 记下来。格式: terraform-prov@pve!terraform-token=<secret>
+
+关键 --privsep 0:
+  privsep=0  -> token 继承 user 全部权限 (实验用这个)
+  privsep=1  -> token 权限 = user 权限 ∩ token 权限的交集
+               只给 token 加角色但 user 没有该权限 -> token 永远拿不到 (最坑)
+               若必须 privsep=1, 两个对象都要在 / 路径配上对应角色
+
+token 存 terraform.tfvars (不入库):
+  proxmox_api_token_id = "terraform-prov@pve!terraform-token"
+  proxmox_api_token_secret = "<secret>"
+
+================================================================
+2. Terraform + bpg/proxmox provider
+================================================================
+2.1 配置要点 (踩过的坑)
+  - provider 版本用 0.124.0
+  - 参数名是 insecure (不是 tls_insecure, 0.124 改名了): insecure = true
+  - endpoint 不带 /api2/json 后缀: 只写 https://192.168.5.2:8006
+  - 资源类型用 proxmox_virtual_environment_vm + clone 块
+      不用 proxmox_cloned_vm: 后者不允许覆盖 cloud-init (IP/hostname 从模板继承不可改)
+  - main.tf 不显式声明 disk / scsihw / operating_system, 全部从模板继承
+      只覆盖 agent / cpu / memory / initialization / network, 避免与继承配置冲突报 duplicate
+
+2.2 国内拉不到 registry.terraform.io -> 用本地镜像
+  1) 去 GitHub releases 下载 provider 二进制 (bpg/proxmox 对应版本)
+  2) 放到本地 filesystem_mirror 目录 (按 .terraformrc 里 path 指定的层级放好)
+  3) 所有命令带:  TF_CLI_CONFIG_FILE=.terraformrc terraform <cmd>
+
+2.3 必须 -parallelism=1
+  PVE 存储锁全局互斥, 并行克隆会抢锁超时。
+  后果: apply 失败可能留孤儿 VM (state 里没有, 但 PVE 上有残留磁盘)。
+  清理: [PVE] qm unlock <id> && qm destroy <id> --purge
+
+================================================================
+3. cloud image 模板制作 (完整流程, 踩坑密集)
+================================================================
+适用: 从 Ubuntu noble-server-cloudimg-amd64.img 做不可变模板。
+模板 900/901 已做好共享使用, 本节供制作新模板 (如禁用 package_upgrade 的 v3) 时对照。
+
+3.1 创建 VM 并导入 cloud image
+  [PVE] qm create 902 --name tpl-ubuntu-2404-v3 --memory 8192 --cores 4 \
+          --net0 virtio,bridge=vmbr0,firewall=1
+  [PVE] qm importdisk 902 /var/lib/vz/template/iso/noble-server-cloudimg-amd64.img local-lvm
+  [PVE] qm set 902 --scsi0 local-lvm:vm-902-disk-0,size=60G
+  [PVE] qm resize 902 scsi0 +57G          # 必须 resize, qm set size 对已导入磁盘不生效
+  [PVE] qm set 902 --scsihw virtio-scsi-pci   # 关键! 默认 lsi 与 cloud image initramfs 不兼容
+  [PVE] qm set 902 --boot order=scsi0
+  [PVE] qm set 902 --ide2 local-lvm:cloudinit
+  [PVE] qm set 902 --ciuser root --cipassword root --ipconfig0 ip=dhcp
+  [PVE] qm set 902 --agent enabled=1 --serial0 socket --vga serial0
+
+  坑: PVE 默认 scsihw=lsi, Ubuntu cloud image 精简 initramfs 不含 lsi 驱动
+      -> 内核起不来, 表现: CPU 0% / 无网络 / 无 QGA / 串口无输出
+  修复: qm set --scsihw virtio-scsi-pci
+
+3.2 首次登录死锁: baseline 要 SSH 进去跑, 但 cloud image 默认禁密码登录
+  走串口 (serial0 socket):
+  [PVE] { sleep 2; echo ""; sleep 1; echo "root"; sleep 1; echo "root"; sleep 2;
+          echo "rm -f /etc/ssh/sshd_config.d/60-cloudimg-settings.conf";
+          echo "{ echo PermitRootLogin yes; echo PasswordAuthentication yes; echo PubkeyAuthentication yes; } > /etc/ssh/sshd_config.d/99-template.conf";
+          echo "systemctl enable --now ssh";
+        } | socat - UNIX-CONNECT:/var/run/qemu-server/902.serial0
+
+  验证运行时配置 (不能只看文件):
+    [VM] sshd -T | grep -i permitrootlogin    # 应为 yes
+    [VM] ss -tlnp | grep :22
+
+  坑: 串口下传多行命令别用 printf "\n" (转义会被吃掉丢行), 用 echo 逐行或 heredoc。
+
+3.3 等 cloud-init 完成再跑 baseline (否则 apt 锁冲突)
+  [Mac] sshpass -p root ssh root@<VM_IP> 'timeout 120 cloud-init status --wait && cloud-init status && bash /root/baseline.sh'
+
+3.4 不可变原则: 禁用 cloud-init package_upgrade (minipc 新坑)
+  模板 900 的 cloud-init 默认跑 apt dist-upgrade, 首次占 apt 锁约 277s, 违背不可变 (节点不该自己升级)。
+  新模板加:
+    [VM] cat > /etc/cloud/cloud.cfg.d/99-disable-upgrade.cfg <<'EOF'
+    package_upgrade: false
+    EOF
+  并卸载 unattended-upgrades:
+    [VM] systemctl disable --now unattended-upgrades; apt-get purge -y unattended-upgrades
+
+3.5 清理身份后转模板 (否则克隆出来身份不重生)
+  [VM] cloud-init clean --logs --seed
+  [VM] truncate -s 0 /etc/machine-id; rm -f /var/lib/dbus/machine-id
+  [VM] rm -f /etc/ssh/ssh_host_*
+  [VM] rm -f /etc/netplan/50-cloud-init.yaml
+  [VM] rm -f /root/.bash_history; apt-get clean -qq; rm -rf /var/lib/apt/lists/* /tmp/*; sync
+  [VM] shutdown -h now
+  [PVE] qm template 902
+
+  注意: 只清理"运行时身份" (machine-id / ssh_host / cloud-init 状态 / netplan)
+        保留 user1 / 99-template.conf / 预装软件包 / sysctl 等模板该有的东西
+
+3.6 试机验证身份重生 (证明模板可用)
+  [PVE] qm clone 902 920 --full --name test-tpl
+  [PVE] qm start 920; qm agent 920 network-get-interfaces   # 取 IP
+  [Mac] sshpass -p root ssh root@<IP> 'hostname; cat /etc/machine-id'   # 应与模板不同
+  验证完销毁: [PVE] qm stop 920 && qm destroy 920 --purge
+
+================================================================
+4. 通用排查速查
+================================================================
+4.1 VM 起不来 / 无网络
+  [PVE] top -p $(cat /var/run/qemu-server/<id>.pid)     # CPU 0% = 内核卡死
+  [PVE] tcpdump -i vmbr0 ether host <MAC>                # 0 包 = 内核没起 (多半 scsihw 问题)
+  [PVE] socat - UNIX-CONNECT:/var/run/qemu-server/<id>.serial0   # 看启动日志
+
+4.2 取 VM IP
+  QGA 通:  [PVE] qm agent <id> network-get-interfaces
+  QGA 不通: [PVE] ip neigh | grep <MAC>   # 查 ARP 表
+
+4.3 apt 锁 / 装软件失败
+  多半是 cloud-init 还在跑 dist-upgrade 占锁:
+  [VM] cloud-init status --wait      # 等变 done
+  [VM] cloud-init status             # 确认 done
+  根治: 新模板禁用 package_upgrade (见 3.4)
+
+4.4 SSH 密码被拒
+  按 3.2 走串口修, 用 sshd -T 看运行时有效值 (drop-in 会覆盖主配置)。
+
+================================================================
+5. 不可变滚动替换方法论 (换 OS / 换模板 = 重建节点)
+================================================================
+原则: 节点不可变, 升级靠建新节点替换, 不就地 apt upgrade。
+
+5.1 不用 create_before_destroy, 用 k8s 原生 drain
+  create_before_destroy 在静态 IP 下会冲突 (新旧节点抢同一个 IP)。
+  正确顺序:
+    1) 建新节点 (新 IP/VMID) -> terraform apply
+    2) 等新节点 Ready (kubectl wait)
+    3) kubectl drain 旧节点 (业务迁移到新节点)
+    4) kubectl delete node 旧节点
+    5) terraform 删旧节点 -> apply
+  任何一步失败, 保留新旧节点, 不进一步破坏。
+
+5.2 workers 用 map 管理, 每项自带 template_id
+  支持逐个 / 批量替换; 回滚就是把 map 改回去再 apply。
+  预留 IP/VMID 池 (如 IP 216-250, VMID 117-160) 供滚动时新节点临时使用。
+
+5.3 安全门 (脚本化时必须内置)
+  - 每个 terraform plan 断言变更数量 (多一个 add/change/destroy 就中止)
+  - drain 前查绑定旧节点的 Bound PV:
+      local-path PV 有节点亲和, drain 不会迁移数据 -> 命中则中止, 需先迁数据再 --allow-stateful
+  - drain 期间持续探测业务 (如 curl 应用), 任一请求失败立即中止, 不删节点不销毁 VM
+  - apply / ansible 失败时保留新旧节点, 只报错
+
+5.4 master 不滚动替换 (维持单点决策)
+  单点 master 替换会中断控制面; 换 master 靠重建整个集群, 不做在线替换。
+
+5.5 配置维护不引入新文件格式
+  不搞 JSON 清单, 复用现有两处:
+    - 节点清单: terraform/variables.tf 的 workers map
+    - 主机清单: ansible 的 hosts.ini [worker] 段
+  脚本用 python3 按固定锚点做原子修改, 写入后字节级回环校验 (add 后 del 与原文件 diff 必须完全一致) 保证可回滚。
+  不自动改文件时, 手工改这两处效果一样。
+
+================================================================
+6. 脚本化设计模式 (供 rollout 类脚本参考)
+================================================================
+- 子命令三段式: verify (只读健康检查) / plan (只读预演, 不改文件) / <动作> (执行)
+  plan 必须做到零副作用, 可反复跑确认目标。
+- 环境变量覆盖默认值 (NODE_BASE / PVE_HOST / PVE_PASS 等), 方便不同环境复用。
+- --dry-run 开关: 只预检和分配, 不做变更。
+- 兼容 macOS 自带 bash 3.2: 不使用关联数组 (declare -A)。
+- 实验网段 (192.168.5.0/24) 统一绕过本机代理, 避免误连 127.0.0.1 代理。
+- 失败时只报错不自动回滚已创建的资源, 给出人工处理提示 (避免误删)。
+
+================================================================
+7. 文档与状态维护约定
+================================================================
+- 步骤/命令/踩坑写 docs/*.txt, 环境状态总览写 PVE_status.txt。
+- 新增 phase 的文档按编号递增命名 (如 12-xxx.txt), 并在 PVE_status.txt 文档索引登记。
+- 配置留档: LB 配置在 lb/haproxy.cfg; terraform 管集群外 (VM/IP/LB 配置), gitops 管集群内。
+- pve/ 是测试特性沙盒, 正式产出只放 pve-minipc/; 验证完的通用方法论提炼回本手册。

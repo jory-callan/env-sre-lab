@@ -1,0 +1,108 @@
+Grafana 自定义插件镜像与 Dashboard/告警规则 GitOps 化
+========================================================
+日期: 2026-12-03
+适用: shared 集群 (192.168.5.10) 的 vmstack
+
+一、背景
+--------
+原先 Grafana 有两处运行时远程下载:
+  1) sync-job (helm hook post-install/post-upgrade) 从 gh-proxy 下载 45 个 dashboard
+     JSON 和 41 条告警规则, 生成 ConfigMap/VMRule。外网慢/失败时 dashboard 变空。
+  2) extraInitContainers 用 busybox wget 从 GitHub release 下载 VM/VLogs 插件。
+改成: 插件预置进镜像, dashboard/规则固化为 Git 静态 manifest 由 ArgoCD 同步。
+
+二、两个镜像 (均推送到内网 zot: 192.168.5.103:20000)
+------------------------------------------------------
+1) Grafana 主镜像 (插件已 COPY 进镜像层, 供参考):
+   192.168.5.103:20000/docker/grafana/grafana:13.2.3-plugins-v1
+   基于 zot 上的 docker/grafana/grafana:13.2.3-distroless
+   注意: /var/lib/grafana 被 PVC 挂载覆盖, 镜像层里的插件实际不可见,
+        所以主镜像是否含插件并不影响运行结果, 保留仅为完整。
+
+2) 插件载体镜像 (真正生效):
+   192.168.5.103:20000/docker/library/busybox:1.38-plugins-v1
+   基于 zot 上的 docker/library/busybox:1.38, 把 7 个插件放在 /plugins/。
+   由 initContainer 在 Pod 启动时 cp 到 PVC 的 /var/lib/grafana/plugins。
+
+三、预装的 7 个 datasource 插件与版本
+--------------------------------------
+  victoriametrics-metrics-datasource  v0.25.2  (GitHub release, 经 gh-proxy)
+  victoriametrics-logs-datasource     v0.29.0  (GitHub release, 经 gh-proxy)
+  questdb-questdb-datasource          v0.1.8   (grafana.com catalog download)
+  redis-datasource                    v2.2.0
+  grafana-clickhouse-datasource       v4.25.0
+  hamedkarbasi93-kafka-datasource     v1.10.0
+  maormil-rabbitmq-datasource         v1.0.0
+
+  vt (VictoriaTraces) 没有独立插件, 用 Grafana 内置 jaeger datasource 接入
+  (VictoriaTraces 提供 Jaeger Query Service JSON API)。
+
+四、构建方法 (在 x86 机器上, 本机是 ARM 不能用)
+------------------------------------------------
+  构建机: shared 节点 192.168.5.10 (x86_64, 4C16G), 已 apt install docker.io。
+  Docker 需配置 HTTP registry:
+    /etc/docker/daemon.json = {"insecure-registries":["192.168.5.103:20000"]}
+    然后 systemctl restart docker
+
+  节点无法访问 docker.io, 基础镜像从 zot 拉:
+    docker pull 192.168.5.103:20000/docker/library/alpine:3.20
+    docker pull 192.168.5.103:20000/docker/library/busybox:1.38
+    docker pull 192.168.5.103:20000/docker/grafana/grafana:13.2.3-distroless
+
+  构建文件在节点 /root/grafana-build/:
+    Dockerfile, Dockerfile.plugins, build.sh, build-plugins.sh, plugins/*.tar.gz|zip
+  本机副本: /tmp/_grafana-build/ (本次临时, 长期以本文档为准)
+
+  构建命令:
+    cd /root/grafana-build
+    bash build.sh           # 主镜像
+    bash build-plugins.sh   # 插件载体镜像
+
+五、关键坑 (踩过的)
+--------------------
+1) 本机是 ARM, 服务器是 x86 —— 不能用本机构建; 在 shared 节点构建。
+   lb VM (192.168.5.251) 只有 1C894Mi, 太慢, 不用。
+2) 节点无法访问 docker.io (i/o timeout), 基础镜像必须从 zot 拉。
+3) zot 是 HTTP, Docker 默认 HTTPS, 必须配 insecure-registries。
+4) Helm grafana chart 镜像是三段式: image.registry + repository + tag。
+   只写 repository 会被加 docker.io/ 前缀导致 InvalidImageName。
+   正确写法:
+     image:
+       registry: 192.168.5.103:20000
+       repository: docker/grafana/grafana
+       tag: 13.2.3-plugins-v1
+5) /var/lib/grafana 是 PVC 挂载, 遮蔽镜像内 /var/lib/grafana/plugins。
+   必须用 initContainer (插件载体镜像) 把插件 cp 进 PVC。
+6) 【最重要】不能删插件包内的任何文件 (*.map, 其他架构二进制)。
+   MANIFEST.txt 签名清单会校验这些文件, 缺失则签名判定为 modified,
+   Grafana 拒绝加载 (日志: "Plugin file listed in the manifest was not found")。
+   正确做法: 保留所有文件, 只删 MANIFEST.txt, 让插件变成"未签名",
+   再通过 grafana.ini 的 allow_loading_unsigned_plugins 白名单放行。
+7) 更新镜像 tag 后, 节点 containerd 会缓存旧镜像 (imagePullPolicy=IfNotPresent):
+   ctr -n k8s.io images remove <image> 然后删 Pod 触发重建。
+
+六、GitOps 改动清单 (gitops-infra 仓库)
+----------------------------------------
+  applications/shared/vmstack/values.yaml:
+    - grafana.image 指向自定义镜像
+    - grafana.extraInitContainers.install-plugins (载体镜像 cp 插件)
+    - grafana.ini.plugins.allow_loading_unsigned_plugins 列出 7 个插件 ID
+    - syncJob.enabled: false, defaultDashboards.enabled: false, defaultRules.enabled: false
+  applications/shared/vmstack/manifests/:
+    - dashboards/*.json  45 个 ConfigMap (带 grafana_dashboard label)
+    - rules/*.json       41 个 VMRule
+    从集群导出后清洗掉 status/managedFields/uid/creationTimestamp,
+    label 的 managed-by 改为 gitops.pve-minipc.io/managed-by
+  applicationsets/shared.yaml:
+    - vmstack 的 sources 增加 path: applications/shared/vmstack/manifests
+      (directory.recurse: true)
+  注: staging/prod 的 grafana.enabled=false, 无需改。
+
+七、验证结果 (2026-12-03)
+--------------------------
+  - Grafana API /api/plugins: 7 个插件全部加载 (总数 58, 之前 53)
+  - dashboard ConfigMap: 45 个
+  - VMRule: 41 个
+  - sync-job: 0 个 (不再远程下载)
+  - shared-vmstack Application: health=Healthy, 166 资源中 4 条 HTTPRoute OutOfSync
+    为 SSA managedFields 假差异 (内容一致), 非本次改动引入。

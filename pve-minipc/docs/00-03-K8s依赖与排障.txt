@@ -1,0 +1,27 @@
+K8s 依赖排序与排障通用规则
+说明: 去环境化, 适用于 app-of-apps / 多组件平台
+
+1. 同步顺序:
+   sync-wave 只在同一个 Application 内生效
+   多个子 Application 之间不会互相等待, 不能靠 wave 做跨应用排序
+
+2. 硬 CRD 依赖:
+   组件启动依赖某 CRD 时, 必须先装 CRD, 或接受引导期短暂 CrashLoop
+   典型: cert-manager 开启 Gateway API 支持依赖 Gateway API CRD
+
+3. CrashLoopBackOff:
+   Kubernetes 有指数退避, CRD/依赖就绪后可能仍长时间不重试
+   确认依赖已就绪后, 删除 Pod 可立即重试
+
+4. 区分状态:
+   ContainerCreating + events 显示 Pulling  -> 正常拉镜像
+   ContainerCreating + events 显示 Failed   -> 真故障
+   只看 Pod 阶段容易误判
+
+5. Application 判读:
+   同时看 sync.status / health.status / conditions / operationState
+   Hook 执行期间出现 OutOfSync / Missing 属于正常过程
+
+6. 排障原则:
+   先用最小命令验证单层能力 (curl / helm pull / kubectl get),
+   再判断是网络层、协议层还是控制器层, 不要直接归因服务端

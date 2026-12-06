@@ -1,0 +1,185 @@
+# ── 采集链路测试 B：Fluent Bit → VLSingle（直写 OTLP）───────
+# 命名空间独立，只采集 K8s 容器日志；缓冲使用 emptyDir，
+# 不挂 hostPath、不复用现有 Fluent Bit 的 position DB，删除命名空间即清理。
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: test-vlogs-fluentbit
+---
+apiVersion: operator.victoriametrics.com/v1
+kind: VLSingle
+metadata:
+  name: test-vlsingle
+  namespace: test-vlogs-fluentbit
+spec:
+  image:
+    tag: v1.53.0
+  retentionPeriod: 1d
+  replicaCount: 1
+  resources:
+    requests:
+      cpu: 20m
+      memory: 128Mi
+  storage:
+    accessModes:
+      - ReadWriteOnce
+    resources:
+      requests:
+        storage: 2Gi
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: test-fluent-bit
+  namespace: test-vlogs-fluentbit
+---
+# kubernetes filter 需要读取 Pod/Namespace/Node 元数据
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: test-fluent-bit
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "namespaces", "nodes"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: test-fluent-bit
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: test-fluent-bit
+subjects:
+  - kind: ServiceAccount
+    name: test-fluent-bit
+    namespace: test-vlogs-fluentbit
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: test-fluent-bit
+  namespace: test-vlogs-fluentbit
+data:
+  fluent-bit.conf: |
+    [SERVICE]
+        Daemon Off
+        Flush 1
+        Grace 5
+        Log_Level info
+        HTTP_Server Off
+        Storage.Path /var/lib/fluent-bit
+        Storage.Sync normal
+        Storage.Backlog.Mem_Limit 5M
+
+    [INPUT]
+        Name tail
+        Path /var/log/containers/*.log
+        multiline.parser docker, cri
+        Tag kube.*
+        DB /var/lib/fluent-bit/kube.db
+        DB.Sync normal
+        Storage.Type filesystem
+        Mem_Buf_Limit 10MB
+        Buffer_Chunk_Size 64k
+        Buffer_Max_Size 2M
+        Skip_Long_Lines On
+        Read_from_Head Off
+
+    [FILTER]
+        Name kubernetes
+        Match kube.*
+        Merge_Log On
+        Keep_Log On
+        K8S-Logging.Parser On
+        K8S-Logging.Exclude On
+        Labels On
+
+    [FILTER]
+        Name modify
+        Match kube.*
+        Add log_source container
+
+    [OUTPUT]
+        Name opentelemetry
+        Match *
+        Host vlsingle-test-vlsingle.test-vlogs-fluentbit.svc.cluster.local
+        Port 9428
+        Logs_uri /insert/opentelemetry/v1/logs
+        Logs_Body_Key $log
+        Logs_Body_Key_Attributes On
+        Compress gzip
+        Tls Off
+        Retry_Limit 3
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: test-fluent-bit
+  namespace: test-vlogs-fluentbit
+spec:
+  selector:
+    matchLabels:
+      app: test-fluent-bit
+  template:
+    metadata:
+      labels:
+        app: test-fluent-bit
+    spec:
+      serviceAccountName: test-fluent-bit
+      tolerations:
+        - operator: Exists
+      containers:
+        - name: fluent-bit
+          image: docker.io/fluent/fluent-bit:5.1.5
+          imagePullPolicy: IfNotPresent
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 128Mi
+          volumeMounts:
+            - name: config
+              mountPath: /fluent-bit/etc/fluent-bit.conf
+              subPath: fluent-bit.conf
+            - name: varlog
+              mountPath: /var/log
+              readOnly: true
+            - name: buffer
+              mountPath: /var/lib/fluent-bit
+      volumes:
+        - name: config
+          configMap:
+            name: test-fluent-bit
+        - name: varlog
+          hostPath:
+            path: /var/log
+            type: Directory
+        - name: buffer
+          emptyDir: {}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: test-vlsingle
+  namespace: test-vlogs-fluentbit
+spec:
+  hostnames:
+    - test-vlogs-fluentbit.demo.internal
+  parentRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: gw
+      namespace: infra-gateway
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - kind: Service
+          name: vlsingle-test-vlsingle
+          port: 9428

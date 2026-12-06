@@ -1,0 +1,71 @@
+# ── 采集链路测试 A：VLAgent → VLSingle ─────────────────────
+# 命名空间独立，只采集 K8s 容器日志，1d 保留，删除命名空间即清理。
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: test-vlogs-vlagent
+---
+# 测试用 VictoriaLogs 单机实例（2Gi，1d 保留）
+apiVersion: operator.victoriametrics.com/v1
+kind: VLSingle
+metadata:
+  name: test-vlsingle
+  namespace: test-vlogs-vlagent
+spec:
+  image:
+    tag: v1.53.0
+  retentionPeriod: 1d
+  replicaCount: 1
+  resources:
+    requests:
+      cpu: 20m
+      memory: 128Mi
+  storage:
+    accessModes:
+      - ReadWriteOnce
+    resources:
+      requests:
+        storage: 2Gi
+---
+# VLAgent：DaemonSet 模式，采集本节点所有 Pod 的容器日志
+# 存储使用默认 ephemeral（emptyDir），删除 Pod 即清理，不留 PVC
+apiVersion: operator.victoriametrics.com/v1
+kind: VLAgent
+metadata:
+  name: test-vlagent
+  namespace: test-vlogs-vlagent
+spec:
+  image:
+    repository: victoriametrics/vlagent
+    tag: v1.53.0
+  k8sCollector:
+    enabled: true
+  remoteWrite:
+    - url: http://vlsingle-test-vlsingle.test-vlogs-vlagent.svc.cluster.local:9428/insert/native
+  resources:
+    requests:
+      cpu: 20m
+      memory: 128Mi
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: test-vlsingle
+  namespace: test-vlogs-vlagent
+spec:
+  hostnames:
+    - test-vlogs-agent.demo.internal
+  parentRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: gw
+      namespace: infra-gateway
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - kind: Service
+          name: vlsingle-test-vlsingle
+          port: 9428

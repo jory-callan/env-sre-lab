@@ -1,0 +1,18 @@
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: harbor
+  namespace: infra-harbor
+spec:
+  parentRefs:
+    - name: gw
+      namespace: infra-gateway
+  hostnames:
+    - harbor.shared.internal
+  rules:
+    - matches:
+        - path: { type: PathPrefix, value: / }
+      backendRefs:
+        # UI 与 /api 都由 Harbor 的 nginx 统一入口分流；直连 harbor-core:80 会让 / 返回 404。
+        - name: harbor
+          port: 80

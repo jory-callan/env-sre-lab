@@ -1,0 +1,68 @@
+---
+# K3s 角色任务入口
+# 按步骤拆分，通过 main.yml 串联
+
+- name: 检查 k3s 是否已安装
+  command: which k3s
+  register: k3s_check
+  changed_when: false
+  failed_when: false
+
+- name: 设置角色（server / agent）
+  set_fact:
+    k3s_role: "{{ 'server' if 'k3s_server' in group_names else 'agent' }}"
+
+- name: 检测是否为第一个 server 节点
+  set_fact:
+    k3s_is_first_server: "{{ inventory_hostname == groups['k3s_server'][0] }}"
+  when: k3s_role == 'server'
+
+# 注意: 节点地址一律取自 hosts.ini（ansible_host / inventory_hostname），
+# 不要改用 ansible_default_ipv4 / ansible_hostname 这类 gathered facts。
+# playbook 对 k3s_server 用了 serial: 1，首批次只能看到自己的 facts，
+# 其他节点的 ansible_default_ipv4 此时是 undefined —— 会导致多节点首次安装时
+# tls-san 被静默写残（selectattr 过滤掉），或直接 fatal（直接取值）。
+# inventory 变量则对全部主机全程可见，与批次无关。
+- name: 收集所有 server 节点 IP（用于 tls-san）
+  set_fact:
+    k3s_server_ips: >-
+      {{ groups['k3s_server'] | map('extract', hostvars, 'ansible_host') | list }}
+  when: k3s_role == 'server'
+
+- name: 收集所有 server 节点 hostname（用于 tls-san）
+  set_fact:
+    k3s_server_hostnames: >-
+      {{ groups['k3s_server'] | list }}
+  when: k3s_role == 'server'
+
+# /etc/hosts 中 TLS SAN 域名解析到哪个地址：取首个 server 节点。
+# 无 HA/VIP 方案，故不引入 keepalived 变量；IP 变化只需改 hosts.ini。
+# agent 节点也要写 /etc/hosts，因此不加 when 判断。
+- name: 计算 TLS SAN 域名的解析目标（首个 server 节点）
+  set_fact:
+    k3s_api_resolve_ip: "{{ hostvars[groups['k3s_server'][0]]['ansible_host'] }}"
+
+# CNI 开关：是否启用 k3s 内置的 flannel。
+# 默认 false —— 不启用内置 CNI，网络交给外部 CNI（如 Cilium）。
+# 必须过 | bool：inventory 取到的是字符串 "false"，而字符串在 Jinja 三元
+# 与条件表达式里非空即为真，不转换会把 false 判成 true。转换后是真正的布尔值。
+# 不加 when，server 与 agent 都要能取到。
+- name: 解析 CNI 开关（是否启用内置 flannel）
+  set_fact:
+    k3s_flannel_enabled: "{{ k3s_enable_flannel | default(false) | bool }}"
+
+- import_tasks: prereq.yml
+
+- import_tasks: config.yml
+
+- import_tasks: install.yml
+  when: k3s_check.rc != 0
+
+- import_tasks: kubectl.yml
+  when: k3s_role == 'server'
+
+- import_tasks: helm.yml
+  when: k3s_role == 'server'
+
+- import_tasks: kubeconfig.yml
+  when: k3s_role == 'server'

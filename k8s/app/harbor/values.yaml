@@ -1,0 +1,80 @@
+# Harbor chart values
+# 镜像全部来自 docker.io/goharbor/*；密码由 install.sh 预创建的 Secret 提供。
+externalURL: http://192.168.5.147:30082
+existingSecretAdminPassword: harbor-admin
+existingSecretAdminPasswordKey: HARBOR_ADMIN_PASSWORD
+
+expose:
+  type: nodePort
+  tls:
+    enabled: false
+  nodePort:
+    name: harbor
+    ports:
+      http:
+        port: 80
+        nodePort: 30082
+
+persistence:
+  enabled: true
+  resourcePolicy: keep
+  persistentVolumeClaim:
+    registry:
+      storageClass: local-path
+      size: 5Gi
+    jobservice:
+      jobLog:
+        storageClass: local-path
+        size: 1Gi
+    database:
+      storageClass: local-path
+      size: 1Gi
+    redis:
+      storageClass: local-path
+      size: 1Gi
+
+# 固定内部密钥，避免每次 helm upgrade 重新随机导致所有组件滚动重启
+secretKey: "not-a-secure-key"
+core:
+  secret: "harborcoresecret"
+  xsrfKey: "harbor-xsrf-key-0123456789abcdef"
+  replicas: 1
+  resources:
+    requests: { cpu: 10m, memory: 128Mi }
+    limits:   { memory: 512Mi }
+jobservice:
+  secret: "harborjobsecret0"
+  replicas: 1
+  resources:
+    requests: { cpu: 5m, memory: 64Mi }
+    limits:   { memory: 256Mi }
+registry:
+  secret: "harborregistry01"
+  credentials:
+    username: harbor_registry_user
+    password: harbor_registry_password
+  replicas: 1
+  resources:
+    requests: { cpu: 5m, memory: 64Mi }
+    limits:   { memory: 256Mi }
+portal:
+  replicas: 1
+  resources:
+    requests: { cpu: 5m, memory: 64Mi }
+    limits:   { memory: 192Mi }
+nginx:
+  replicas: 1
+  resources:
+    requests: { cpu: 5m, memory: 64Mi }
+    limits:   { memory: 192Mi }
+
+# 2C10G 小规格：关掉扫描器与 exporter
+trivy:
+  enabled: false
+exporter:
+  enabled: false
+
+database:
+  type: internal
+redis:
+  type: internal

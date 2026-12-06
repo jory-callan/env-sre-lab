@@ -1,0 +1,100 @@
+{
+  "distSpecVersion": "1.1.0",
+  "storage": {
+    "rootDirectory": "./zot-data",
+    "dedupe": true,
+    "gc": true,
+    "gcDelay": "1h",
+    "gcInterval": "24h"
+  },
+  "http": {
+    "address": "0.0.0.0",
+    "port": "20000",
+    "realm": "zot",
+    "compat": ["docker2s2"],
+    "auth": {
+      "htpasswd": {
+        "path": "./htpasswd"
+      },
+      "failDelay": 3
+    },
+    "accessControl": {
+      "repositories": {
+        "**": {
+          "anonymousPolicy": ["read", "create", "update"],
+          "defaultPolicy": ["read"],
+          "policies": [
+            {
+              "users": ["ci"],
+              "actions": ["read", "create", "update"]
+            },
+            {
+              "users": ["dev"],
+              "actions": ["read", "create"]
+            }
+          ]
+        }
+      },
+      "adminPolicy": {
+        "users": ["admin"],
+        "actions": ["read", "create", "update", "delete"]
+      }
+    }
+  },
+  "log": {
+    "level": "info"
+  },
+  "extensions": {
+    "search": {
+      "enable": true
+    },
+    "ui": {
+      "enable": true
+    },
+    "sync": {
+      "enable": true,
+      "registries": [
+		  {
+			"urls": ["https://docker.1ms.run"],
+			"tlsVerify": true,
+			"onDemand": true,
+			"manifestCheckInterval": "720h",
+			"platforms": ["linux/amd64", "linux/arm64"],
+			"content": [{"prefix": "**", "destination": "/docker"}]
+		  },
+		  {
+			"urls": ["https://k8s.nju.edu.cn"],
+			"tlsVerify": true,
+			"onDemand": true,
+			"manifestCheckInterval": "720h",
+			"platforms": ["linux/amd64", "linux/arm64"],
+			"content": [{"prefix": "**", "destination": "/k8s"}]
+		  },
+		  {
+			"urls": ["https://quay.nju.edu.cn"],
+			"tlsVerify": true,
+			"onDemand": true,
+			"manifestCheckInterval": "720h",
+			"platforms": ["linux/amd64", "linux/arm64"],
+			"content": [{"prefix": "**", "destination": "/quay"}]
+		  },
+		  {
+			"urls": ["https://ghcr.nju.edu.cn"],
+			"tlsVerify": true,
+			"onDemand": true,
+			"manifestCheckInterval": "720h",
+      "platforms": ["linux/amd64", "linux/arm64"],
+			"content": [{"prefix": "**", "destination": "/ghcr"}]
+		  },
+		  {
+			"urls": ["https://gcr.nju.edu.cn"],
+			"tlsVerify": true,
+			"onDemand": true,
+			"manifestCheckInterval": "720h",
+			"platforms": ["linux/amd64", "linux/arm64"],
+			"content": [{"prefix": "**", "destination": "/gcr"}]
+		  }
+		]
+    }
+  }
+}

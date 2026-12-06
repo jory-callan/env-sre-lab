@@ -1,0 +1,54 @@
+# ArgoCD 自身引导（命令式例外 #1，见 03-gitops-platform.md 3.7）
+# vendored chart: argo-cd-10.11.1.tgz（app v3.5.6）
+global:
+  domain: argocd.shared.internal
+  image:
+    # 走 zot 的 docker.io mirror：docker.io/argoproj/argocd -> zot /v2/docker/argoproj/argocd
+    repository: docker.io/argoproj/argocd
+    tag: v3.5.6
+
+server:
+  replicas: 1
+  service:
+    type: NodePort
+    nodePortHttp: 30800
+    nodePortHttps: 30443
+
+# Gateway 在 443 终止 TLS 后回源明文；ArgoCD 官方对“置于 TLS 终止代理之后”的推荐配置。
+# 不开会 307 跳 https → Gateway 再终止 → 又跳，形成重定向循环。
+# 影响：30443 这个 NodePort 不再是 https（argocd-server 不再自带 TLS），IP:端口入口请用 30800。
+configs:
+  params:
+    server.insecure: true
+
+controller:
+  replicas: 1
+
+repoServer:
+  replicas: 1
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits:   { cpu: 500m, memory: 1Gi }
+
+applicationSet:
+  replicas: 1
+
+# 2C10G 资源约束：关闭 dex（本地 admin 登录不受影响；且 zot 只有 v2.46.1 与 chart 默认 v2.46.0 不符）
+dex:
+  enabled: false
+
+# zot 已缓存 docker/library/redis:8.6.4-alpine
+redis:
+  image:
+    repository: docker.io/library/redis
+    tag: 8.6.4-alpine
+
+# 注释保留这个特性。
+# admin 口令统一为 admin123（与 00-conventions 一致），值必须是 bcrypt hash：
+#   argocd account bcrypt --password admin123
+# 改密时 argocdServerAdminPassword 与 Mtime 必须一起改，否则 helm upgrade 视为无变化。
+# 注意：helm upgrade 会用这里的值覆盖 UI/CLI 上改过的密码。
+# configs:
+#   secret:
+#     argocdServerAdminPassword: "$2a$10$24fTGWQzTv2V006u89lKuehRo0IKIivGmQVEAU/yDzI/c1EP/9HEi"
+#     argocdServerAdminPasswordMtime: "2026-11-01T18:42:38Z"

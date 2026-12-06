@@ -1,0 +1,120 @@
+GitOps 集群上线与下线
+最后更新 2026-12-05
+说明: 新集群接入 / 旧集群退出的标准动作。只覆盖 gitops-* 两个仓库 + shared 上的 ArgoCD 命令;
+      VM(Terraform)、LB、DNS、路由器不在本文范围, 各自按自身流程处理。
+      命令前缀 [Mac] = 本机执行    [shared] = KUBECONFIG=~/.kube/shared.yaml 执行
+
+================================================================
+0. 前置约定 (先看懂再操作)
+================================================================
+- ArgoCD 部署在 shared, 走 in-cluster (https://kubernetes.default.svc), shared 无需注册 Secret。
+- gitops-infra = 平台组件; gitops-apps = 业务应用。两个独立仓库, 分别推 Gitea main。
+- 每个集群在两个仓库各有一份 applicationsets/<env>.yaml 和 applications/<env>/...。
+- root app 已开 automated.prune=true + selfHeal=true:
+  git 里删掉 applicationsets/<env>.yaml -> ApplicationSet CR 会被自动清理。
+- ApplicationSet 带 preserveResourcesOnDeletion=true:
+  删 ApplicationSet 不会连带删它生成的 Application, 所以 Application CR 仍需手动删。
+- 集群注册 Secret (带真实 token/CA) 不在 git 里, 也要手动删。
+  结论: 开 prune 后下线主要靠改 git, 但 Application + 集群 Secret 这两步仍需命令。
+- argocd-config 文件编号按环境分组, 不递增:
+  shared = 10-* (公共)  dev = 20-* (预留)  staging = 30-* (模板)  prod = 40-*。
+- 任何带真实 token/CA 的 yaml 都不要提交进 git; 11/12 里的凭据是 base64 明文, 不是加密。
+
+================================================================
+1. 新集群上线 (以 dev 为例)
+================================================================
+1.1 目标集群建 argocd-manager 账号  [Mac]
+  按 40-/41-/42- 模板生成 20-dev-manager-{sa,rbac,token}.yaml, 改 namespace/name:
+    KUBECONFIG=~/.kube/dev.yaml kubectl apply -f 20-dev-manager-sa.yaml \
+      -f 20-dev-manager-rbac.yaml -f 20-dev-manager-token.yaml
+  取 token (明文) 和 CA (base64 原样):
+    TOK=$(KUBECONFIG=~/.kube/dev.yaml kubectl -n kube-system \
+      get secret argocd-manager-token -o jsonpath='{.data.token}' | base64 -d)
+    CA=$(KUBECONFIG=~/.kube/dev.yaml kubectl -n kube-system \
+      get secret argocd-manager-token -o jsonpath='{.data.ca\.crt}')
+
+1.2 在 shared 注册集群  [Mac]
+  复制 43-cluster-prod.yaml 为 23-cluster-dev.yaml, 改 metadata.name / config.server / label,
+  替换占位符后 apply (sed 管道, 不落临时文件):
+    sed -e "s|__DEV_BEARER_TOKEN__|$TOK|g" -e "s|__DEV_CA_DATA__|$CA|g" \
+      23-cluster-dev.yaml | KUBECONFIG=~/.kube/shared.yaml kubectl apply -f -
+  注意: 集群注册必须在对应 ApplicationSet 生效前完成, 否则 Application 会短暂报 cluster not found。
+
+1.3 在 gitops-* 两个仓库加声明
+  gitops-infra:
+    applicationsets/dev.yaml           (复制 prod.yaml, 改 name / destination / generator path)
+    applications/dev/<组件>/config.yaml + values.yaml  (从 prod 复制按差异改)
+  gitops-apps:
+    applicationsets/dev.yaml           (同上, project 用 apps)
+    applications/dev/<应用>/config.yaml + values.yaml (+ manifests)
+  两个仓库分别 commit + push 到 Gitea main。
+
+1.4 让 ArgoCD 拉到新提交  [shared]
+  kubectl -n infra-argocd annotate application root argocd.argoproj.io/refresh=hard --overwrite
+  kubectl -n infra-argocd annotate application gitops-apps-root argocd.argoproj.io/refresh=hard --overwrite
+  等 1-2 分钟 (root 看到新 revision 才会生成新 ApplicationSet)。
+
+1.5 验收  [shared]
+  kubectl -n infra-argocd get applicationsets
+  kubectl -n infra-argocd get applications
+  kubectl -n infra-argocd get secrets -l argocd.argoproj.io/secret-type=cluster
+  通过标准: 新增 dev / apps-dev 两个 ApplicationSet; 新集群的 Application 全部 Synced/Healthy;
+            cluster Secret 里出现 dev。
+
+================================================================
+2. 旧集群下线 (以 staging 为例)
+================================================================
+2.1 git 侧 —— 这部分 prune 自动做  [Mac]
+  删文件:
+    gitops-infra: applicationsets/staging.yaml  applications/staging/
+    gitops-apps:  applicationsets/staging.yaml  applications/staging/
+  两个仓库分别 commit + push 到 Gitea main。
+  然后 hard refresh 两个 root (命令同 1.4), 等 1-2 分钟。
+  root prune=true 会自动删掉集群里的 staging / apps-staging 这两个 ApplicationSet CR。
+
+2.2 运行态 —— prune 覆盖不到, 必须手动  [shared]
+  (a) 删 ApplicationSet 残留的 Application
+      preserveResourcesOnDeletion=true 导致删 ApplicationSet 不删 Application:
+      kubectl -n infra-argocd delete applications \
+        -l 'gitops.pve-minipc.io/cluster in (staging)' --ignore-not-found
+  (b) 删集群注册 Secret (不在 git 里)
+      kubectl -n infra-argocd delete secret cluster-staging --ignore-not-found
+  (c) 如果 git 改完但 ApplicationSet 又"复活": 是 ArgoCD 用了旧 git 缓存。
+      先 hard refresh root, 等 revision 更新后再删一次即可。
+
+2.3 VM / 外部设施
+  - VM 由 Terraform 管理, 本文不处理。VM 销毁后, 旧集群上的 SA/RBAC/token、命名空间、
+    PVC 随节点一起消失, 不需要 SSH 进去手工清 (全程是 API 操作, 不是 SSH)。
+  - 只在 VM 要复用、或 ArgoCD 已连不上旧集群时, 才用旧集群 kubeconfig 做一次残留清理。
+  - LB / DNS / 路由器按各自流程处理, 本文不改。
+
+2.4 验收  [shared]
+  kubectl -n infra-argocd get applicationsets          # 不应再有 staging / apps-staging
+  kubectl -n infra-argocd get applications             # 不应再有 label cluster=staging 的
+  kubectl -n infra-argocd get secrets \
+    -l argocd.argoproj.io/secret-type=cluster          # 不应再有 cluster-staging
+
+================================================================
+3. prune 的边界 (为什么下线还要敲命令)
+================================================================
+- root app 的 prune 只作用于它自己 source 目录里的对象, 也就是 applicationsets/*.yaml。
+  所以它只能自动清 ApplicationSet CR, 管不到 Application CR 和 Secret。
+- Application CR 由 ApplicationSet 生成; ApplicationSet 的 preserveResourcesOnDeletion=true
+  是故意保留资源的保护开关, 改掉它会让删 ApplicationSet 级联删除 Application 及其全部
+  资源 (含 PVC, local-path 是 Delete 策略, 数据不可恢复), 不要为了省一条命令去动它。
+- 集群注册 Secret 由带占位符的模板 + 脚本动态生成, 不在 git, 只能命令式删除。
+  想让它也进 git, 需要改用 Sealed Secrets / External Secrets, 属于另一个改造。
+- 因此当前下线流程 = git 删 applicationset 文件 (自动) + 一次 delete applications + 一次
+  delete secret (手动)。两步手动命令是必要的补偿, 不是因为 GitOps 要求 SSH 进旧集群。
+
+================================================================
+4. 常用命令速查
+================================================================
+  导出 KUBECONFIG  export KUBECONFIG=~/.kube/shared.yaml
+  硬刷新            kubectl -n infra-argocd annotate application <root|gitops-apps-root> \
+                      argocd.argoproj.io/refresh=hard --overwrite
+  看 revision       kubectl -n infra-argocd get application root \
+                      -o custom-columns='NAME:.metadata.name,SYNC:.status.sync.status,REV:.status.sync.revision'
+  按集群筛选应用    kubectl -n infra-argocd get applications -l 'gitops.pve-minipc.io/cluster in (dev,staging)'
+  删某集群应用      kubectl -n infra-argocd delete applications -l 'gitops.pve-minipc.io/cluster=<env>' --ignore-not-found
+  删集群注册        kubectl -n infra-argocd delete secret cluster-<env> --ignore-not-found

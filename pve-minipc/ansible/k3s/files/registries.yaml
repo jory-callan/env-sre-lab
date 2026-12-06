@@ -1,0 +1,25 @@
+# 由 ansible 管理 - 镜像走 zot mirror (192.168.5.103:20000)
+# zot 上游命名空间: /v2/<{docker,ghcr,gcr,k8s}>/<repo>
+mirrors:
+  "docker.io":
+    endpoint:
+      - "http://192.168.5.103:20000/v2/docker"
+  "gcr.io":
+    endpoint:
+      - "http://192.168.5.103:20000/v2/gcr"
+  "ghcr.io":
+    endpoint:
+      - "http://192.168.5.103:20000/v2/ghcr"
+  "quay.io":
+    endpoint:
+      - "http://192.168.5.103:20000/v2/quay"
+  "registry.k8s.io":
+    endpoint:
+      - "http://192.168.5.103:20000/v2/k8s"
+  "192.168.5.103:20000":
+    endpoint:
+      - "http://192.168.5.103:20000/v2/"
+configs:
+  "192.168.5.103:20000":
+    tls:
+      insecure_skip_verify: true

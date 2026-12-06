@@ -1,0 +1,20 @@
+# HTTP -> HTTPS 强制跳转。
+# 只挂到 Gateway 的 http listener（sectionName），否则 https 会被自身重定向成死循环。
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: kdebug-https-redirect
+  namespace: app-kdebug
+spec:
+  parentRefs:
+    - name: gw
+      namespace: infra-gateway
+      sectionName: http
+  hostnames:
+    - kdebug.demo.internal
+  rules:
+    - filters:
+        - type: RequestRedirect
+          requestRedirect:
+            scheme: https
+            statusCode: 301

@@ -1,0 +1,208 @@
+# ── OpenTelemetry Collector values ────────────────────────
+# 角色：OTLP 网关（Deployment）
+#   metrics -> VictoriaMetrics VMSingle（Prometheus remote write）
+#   logs    -> VictoriaLogs VLSingle（OTLP/HTTP）
+#   traces  -> VictoriaTraces VTSingle（OTLP/HTTP）
+#   events  -> VictoriaLogs（k8sobjects receiver 采集 Kubernetes Events）
+
+mode: deployment
+replicaCount: 1
+
+fullnameOverride: "otel-collector"
+
+image:
+  # 必须使用 contrib 发行版：prometheusremotewrite exporter 不在 k8s/core 发行版中
+  repository: docker.io/otel/opentelemetry-collector-contrib
+  tag: "0.163.2"
+  pullPolicy: IfNotPresent
+
+command:
+  name: otelcol-contrib
+
+ports:
+  otlp:
+    enabled: true
+  otlp-http:
+    enabled: true
+  metrics:
+    enabled: true
+  jaeger-compact:
+    enabled: false
+  jaeger-thrift:
+    enabled: false
+  jaeger-grpc:
+    enabled: false
+  zipkin:
+    enabled: false
+
+presets:
+  # 恢复 chart 默认：自动注入 k8sattributes processor + RBAC，应用到所有 pipeline
+  kubernetesAttributes:
+    enabled: true
+  # 采集 Kubernetes Events，补充日志覆盖面
+  kubernetesEvents:
+    enabled: true
+
+config:
+  receivers:
+    # 关闭 chart 默认的 Jaeger / Zipkin 接收器，只保留标准 OTLP
+    jaeger: null
+    zipkin: null
+    otlp:
+      protocols:
+        grpc:
+          endpoint: ${env:MY_POD_IP}:4317
+        http:
+          endpoint: ${env:MY_POD_IP}:4318
+    prometheus:
+      config:
+        scrape_configs:
+          - job_name: opentelemetry-collector
+            scrape_interval: 30s
+            static_configs:
+              - targets:
+                  - ${env:MY_POD_IP}:8888
+
+  processors:
+    memory_limiter:
+      check_interval: 5s
+      limit_percentage: 80
+      spike_limit_percentage: 25
+    # 显式限制单批大小：默认 send_batch_size 8192，队列满时单批越大内存占用越高
+    batch:
+      send_batch_size: 2048
+      send_batch_max_size: 4096
+      timeout: 2s
+
+  exporters:
+    prometheus_remote_write/vmsingle:
+      endpoint: http://vmsingle-monitoring.monitoring.svc.cluster.local:8428/api/v1/write
+      # 等价于旧版 resource_to_telemetry_conversion.enabled=true，
+      # 但排除已映射为 job/instance 的 service.* 属性
+      resource_constant_labels:
+        included: ["*"]
+        excluded: ["service.name", "service.instance.id", "service.namespace"]
+      retry_on_failure:
+        enabled: true
+        initial_interval: 5s
+        max_interval: 30s
+        max_elapsed_time: 300s
+      sending_queue:
+        enabled: true
+        queue_size: 1000
+        num_consumers: 4
+
+    otlp_http/victorialogs:
+      logs_endpoint: http://vlsingle-monitoring.monitoring.svc.cluster.local:9428/insert/opentelemetry/v1/logs
+      headers:
+        VL-Stream-Fields: "k8s.namespace.name,k8s.pod.name,k8s.container.name,kubernetes.namespace_name,kubernetes.pod_name,kubernetes.container_name,kubernetes.labels.app.kubernetes.io/name,service.name"
+      compression: gzip
+      retry_on_failure:
+        enabled: true
+        initial_interval: 5s
+        max_interval: 30s
+        max_elapsed_time: 300s
+      sending_queue:
+        enabled: true
+        queue_size: 1000
+        num_consumers: 4
+
+    otlp_http/victoriatraces:
+      traces_endpoint: http://vtsingle-monitoring.monitoring.svc.cluster.local:10428/insert/opentelemetry/v1/traces
+      compression: gzip
+      retry_on_failure:
+        enabled: true
+        initial_interval: 5s
+        max_interval: 30s
+        max_elapsed_time: 300s
+      sending_queue:
+        enabled: true
+        queue_size: 1000
+        num_consumers: 4
+
+    # 旁路复制到外部 OpenObserve（192.168.5.111:5080，docker compose 部署）
+    # 组织 default，Basic Auth = admin@admin.com:Admin123!
+    # 集群内不部署 OpenObserve；若该地址不可用，此 exporter 只会在队列里重试，不影响 VL/VT 链路
+    otlp_http/openobserve:
+      logs_endpoint: http://192.168.5.111:5080/api/default/v1/logs
+      traces_endpoint: http://192.168.5.111:5080/api/default/v1/traces
+      headers:
+        Authorization: "Basic YWRtaW5AYWRtaW4uY29tOkFkbWluMTIzIQ=="
+      compression: gzip
+      retry_on_failure:
+        enabled: true
+        initial_interval: 5s
+        max_interval: 30s
+        max_elapsed_time: 300s
+      sending_queue:
+        enabled: true
+        queue_size: 1000
+        num_consumers: 4
+
+    # 旁路复制到外部 SigNoz（192.168.5.111:4318，OTLP/HTTP 原生端口）
+    # 注意：8080 是 UI 端口，/otlp/v1/logs 会命中 SPA 兜底返回 HTML，不能用于上报
+    # OTLP ingestion 默认无鉴权，无需带 Authorization
+    otlp_http/signoz:
+      logs_endpoint: http://192.168.5.111:4318/v1/logs
+      traces_endpoint: http://192.168.5.111:4318/v1/traces
+      compression: gzip
+      retry_on_failure:
+        enabled: true
+        initial_interval: 5s
+        max_interval: 30s
+        max_elapsed_time: 300s
+      sending_queue:
+        enabled: true
+        queue_size: 1000
+        num_consumers: 4
+
+  extensions:
+    health_check:
+      endpoint: ${env:MY_POD_IP}:13133
+
+  service:
+    extensions:
+      - health_check
+    telemetry:
+      metrics:
+        readers:
+          - pull:
+              exporter:
+                prometheus:
+                  host: ${env:MY_POD_IP}
+                  port: 8888
+    pipelines:
+      metrics:
+        receivers: [otlp, prometheus]
+        processors: [memory_limiter, batch]
+        exporters: [prometheus_remote_write/vmsingle]
+      logs:
+        # k8sobjects（Kubernetes Events）由 presets.kubernetesEvents 自动追加
+        # k8sattributes 由 presets.kubernetesAttributes 自动追加（chart 默认行为）
+        receivers: [otlp]
+        processors: [memory_limiter, batch]
+        exporters: [otlp_http/victorialogs, otlp_http/openobserve, otlp_http/signoz]
+      traces:
+        receivers: [otlp]
+        processors: [memory_limiter, batch]
+        exporters: [otlp_http/victoriatraces, otlp_http/openobserve, otlp_http/signoz]
+
+resources:
+  # 单节点 lab CPU requests 接近上限，降低 request 为 Fluent Bit 留出空间
+  requests:
+    cpu: 50m
+    memory: 256Mi
+  limits:
+    cpu: 500m
+    memory: 512Mi
+
+service:
+  type: ClusterIP
+
+# prometheus-operator CRD 已由 victoria-metrics-k8s-stack 前置安装，
+# 开启 ServiceMonitor，由 VM Operator 转换为 VMServiceScrape 供 VMAgent 采集
+serviceMonitor:
+  enabled: true
+  metricsEndpoints:
+    - port: metrics
+      interval: 30s

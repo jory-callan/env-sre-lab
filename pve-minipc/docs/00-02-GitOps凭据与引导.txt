@@ -1,0 +1,27 @@
+GitOps 凭据与引导通用规则
+说明: 去环境化, 适用于 ArgoCD + 私有 Git + 私有 OCI
+
+1. 凭据不入 git:
+   仓库凭据、集群凭据一律以 Secret 存在 ArgoCD 所在命名空间
+   轮换只改 Secret, 不动业务仓库
+
+2. 固定引导顺序:
+   chart 推仓库 -> 装 ArgoCD -> 写仓库凭据 -> 写集群凭据 -> apply root app
+   顺序颠倒会出现 Application 无法比较或无法连接目标集群
+
+3. 纳管目标集群:
+   用专用 ServiceAccount + token + cluster Secret
+   不复用 kubeconfig 管理员证书, 最小权限且可单独吊销
+
+4. CLI 不是唯一路径:
+   argocd CLI 受网络/port-forward/协议影响时,
+   直接用 kubectl 写 repository / cluster Secret, 结果确定且可复现
+
+5. Secret 类型:
+   repository  = 单个仓库地址
+   repo-creds  = 前缀匹配模板
+   cluster     = 目标集群连接信息
+   三者用途不要混用
+
+6. 凭据先验证再搭建:
+   任何给出的账号口令, 先用真实登录或 API 验证通过再继续

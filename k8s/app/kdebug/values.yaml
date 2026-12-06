@@ -1,0 +1,72 @@
+# kdebug values
+replicaCount: 2
+
+image:
+  repository: ghcr.io/jory-callan/kdebug
+  tag: v1.0.2
+  pullPolicy: IfNotPresent
+
+service:
+  port: 80
+  targetPort: 8080
+
+# NodePort：集群外临时调试用
+nodePort:
+  enabled: true
+  port: 30302
+
+# HPA
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 5
+  targetCPUUtilizationPercentage: 70
+
+# PDB
+pdb:
+  enabled: true
+  minAvailable: 1
+
+# 反亲和
+podAntiAffinity:
+  enabled: true
+  topologyKey: kubernetes.io/hostname
+
+# 命名空间配额
+resourceQuota:
+  enabled: true
+  quota:
+    requests.cpu: "500m"
+    requests.memory: "512Mi"
+    limits.cpu: "1000m"
+    limits.memory: "1Gi"
+    pods: "10"
+  limitRange:
+    default:
+      cpu: 200m
+      memory: 128Mi
+    defaultRequest:
+      cpu: 50m
+      memory: 64Mi
+    max:
+      cpu: 500m
+      memory: 256Mi
+
+# 复用已有 Envoy Gateway（infra-gateway/gw），HTTPRoute 由 chart 生成
+gateway:
+  enabled: true
+  className: eg
+  create: false
+  name: gw
+  namespace: infra-gateway
+  httpRoutes:
+    - name: kdebug
+      # 只挂 https listener；80 端口由 manifests/ 中的 301 跳转独占，避免路由重叠
+      sectionName: https
+      hostnames:
+        - kdebug.demo.internal
+      rules:
+        - matches:
+            - path:
+                type: PathPrefix
+                value: /

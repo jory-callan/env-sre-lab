@@ -1,0 +1,21 @@
+GitOps 变更确认节奏通用规则
+说明: 去环境化, 适用于 ArgoCD 自动同步
+
+1. 传播有先后:
+   git push -> root Application 比较 -> 子 Application 更新
+   子 Application 未变, 先确认 root 的 sync.revision 是否等于本地 HEAD
+
+2. 不要用短时间状态下结论:
+   默认轮询间隔为分钟级; Unknown / OutOfSync 可能只是尚未比较
+   需要立即验证时, 给目标 Application 加 refresh 注解强制刷新
+
+3. 自动化策略:
+   业务组件可 prune + selfHeal
+   承载控制面自身的 Application 只 selfHeal, prune 关闭
+
+4. 变更验证:
+   一次变更至少确认 revision、sync 状态、health 状态、关键 Pod 实际运行
+   四者一致才算生效
+
+5. 提交粒度:
+   一次提交只做一类变更, 便于回滚和定位

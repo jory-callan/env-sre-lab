@@ -1,0 +1,77 @@
+# Gitea 引导（新增命令式例外，见 03-gitops-platform.md 3.7）
+# 先于 ArgoCD 安装，作为两个 gitops 仓库的宿主，解决 ArgoCD↔Gitea 鸡生蛋。
+# vendored chart: gitea-12.7.0.tgz（app 1.27.0）
+# gitea 的 /data 在 gitea-shared-storage，postgres 在 data-gitea-postgresql-0（两个独立 PVC）。
+# 升级时新旧 gitea pod 会同时挂同一个 /data（leveldb 队列锁冲突 → CrashLoopBackOff），
+# 因此单副本 + RWO 存储必须 Recreate，不能滚动更新。
+strategy:
+  type: Recreate
+
+image:
+  registry: docker.io
+  repository: gitea/gitea
+  tag: "1.27.0"          # rootless=true 渲染为 1.27.0-rootless（zot 已缓存）
+  rootless: true
+  pullPolicy: IfNotPresent
+
+# Valkey（Redis 的兼容 fork）单副本，不做集群/HA。
+# cache/session/queue 全部指向它：升级不再丢会话，队列不再依赖 /data 的 leveldb。
+# 镜像 docker.io/bitnamilegacy/valkey:8.1.3-debian-12-r3 已推入 zot。
+valkey:
+  enabled: true
+  architecture: standalone
+  global:
+    valkey:
+      password: gitea-valkey
+  primary:
+    persistence:
+      enabled: true
+      storageClass: local-path
+      size: 2Gi
+    resources:
+      requests: { cpu: 50m, memory: 64Mi }
+      limits:   { memory: 192Mi }
+  metrics:
+    enabled: false
+valkey-cluster: { enabled: false }
+memcached: { enabled: false }
+postgresql-ha: { enabled: false }
+
+postgresql:
+  enabled: true
+  architecture: standalone
+  global:
+    postgresql:
+      auth: { password: gitea, database: gitea, username: gitea }
+  primary:
+    persistence: { storageClass: local-path }
+
+persistence:
+  storageClass: local-path
+
+service:
+  http: { type: NodePort, nodePort: 30080 }
+  ssh:  { type: NodePort, nodePort: 30022 }
+
+gitea:
+  admin:
+    username: admin
+    password: admin123
+    email: admin@local.domain
+  config:
+    server:
+      ROOT_URL: https://gitea.shared.internal/
+      DOMAIN: gitea.shared.internal
+      SSH_DOMAIN: gitea.shared.internal
+      SSH_PORT: 30022
+      SSH_LISTEN_PORT: 22
+    # ROOT_URL 是 https 时 Gitea 默认给会话 Cookie 打 Secure 标记，
+    # 浏览器在 http://<ip>:30080 下会丢弃该 Cookie，导致登录后立刻回退为未登录。
+    # NodePort(http) 与域名(https) 两条入口都要能登录，这里显式关闭。
+    # 注意：键在 [session] 段，写在 [security] 段无效（实测）。
+    session:
+      COOKIE_SECURE: false
+
+resources:
+  requests: { cpu: 100m, memory: 128Mi }
+  limits:   { memory: 512Mi }

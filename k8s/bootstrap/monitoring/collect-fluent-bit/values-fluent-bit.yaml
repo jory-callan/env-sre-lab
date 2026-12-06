@@ -1,0 +1,224 @@
+# ── Fluent Bit values ─────────────────────────────────────
+# 角色：DaemonSet 采集
+#   1) 所有节点容器日志        /var/log/containers/*.log
+#   2) 节点系统日志            /var/log/{syslog,kern.log,auth.log,dmesg}
+#   3) systemd journal         k3s / containerd / ssh / cron 等关键 unit
+# 统一经 OTLP/HTTP 写入 OTel Collector，再落到 VictoriaLogs
+#
+# 可靠性要点：
+#   - 全链路 filesystem buffering + position DB，Fluent Bit 重启/后端抖动不丢数据
+#   - 输出队列落盘（storage.total_limit_size），下游不可用时按容量回压而不是直接丢弃
+#
+# 适配器约定：
+#   - 只做“本地日志 -> 标准 OTLP log record”的翻译，不要求 OTel 侧做任何来源特判
+#   - Kubernetes 元数据保留为日志属性（kubernetes.*），由查询侧直接使用
+#   - Fluent Bit 5.1 的 OTel output 无法为每条记录动态生成 pod 级 Resource 属性；
+#     因此 Resource 保持为空，不伪造 k8s.pod.*，也不诱导 OTel 用 connection 错误关联
+#   - OTel logs pipeline 保持通用处理（memory_limiter -> batch），不启用 k8sattributes
+
+kind: DaemonSet
+
+image:
+  # 走内网 registry mirror（docker.io -> zot）
+  repository: docker.io/fluent/fluent-bit
+  tag: "5.1.5"
+  pullPolicy: IfNotPresent
+
+fullnameOverride: "fluent-bit"
+
+# 采集所有节点，包括带污点的控制面
+tolerations:
+  - operator: Exists
+
+# 持久化缓冲目录（hostPath，DaemonSet 每个节点各自一份）
+extraVolumes:
+  - name: flb-storage
+    hostPath:
+      path: /var/lib/fluent-bit
+      type: DirectoryOrCreate
+  - name: run-journal
+    hostPath:
+      path: /run/log/journal
+      type: Directory
+
+extraVolumeMounts:
+  - name: flb-storage
+    mountPath: /var/lib/fluent-bit
+  - name: run-journal
+    mountPath: /run/log/journal
+    readOnly: true
+
+resources:
+  # 单节点 lab CPU requests 接近上限，使用最小 request
+  # 注意：Kubernetes 会把未声明的 request 默认成 limit，因此必须显式写 cpu
+  requests:
+    cpu: 20m
+    memory: 64Mi
+  limits:
+    cpu: 200m
+    memory: 256Mi
+
+config:
+  service: |
+    [SERVICE]
+        Daemon Off
+        Flush 1
+        Grace 5
+        Log_Level info
+        Parsers_File /fluent-bit/etc/parsers.conf
+        Parsers_File /fluent-bit/etc/conf/custom_parsers.conf
+        HTTP_Server On
+        HTTP_Listen 0.0.0.0
+        HTTP_Port 2020
+        Health_Check On
+        # ── 文件系统缓冲 ──────────────────────────────
+        Storage.Path /var/lib/fluent-bit/data
+        Storage.Sync normal
+        Storage.Checksum off
+        Storage.Backlog.Mem_Limit 10M
+        Storage.Max_Chunks_Up 128
+        Storage.Metrics On
+
+  inputs: |
+    # ── 1. 容器日志（全命名空间）────────────────────
+    [INPUT]
+        Name tail
+        Path /var/log/containers/*.log
+        multiline.parser docker, cri
+        Tag kube.*
+        DB /var/lib/fluent-bit/data/kube.db
+        DB.Sync normal
+        Storage.Type filesystem
+        Mem_Buf_Limit 10MB
+        Buffer_Chunk_Size 64k
+        Buffer_Max_Size 2M
+        Skip_Long_Lines On
+        Read_from_Head Off
+
+    # ── 2. 节点系统日志 ─────────────────────────────
+    [INPUT]
+        Name tail
+        Path /var/log/syslog
+        Path_Key log_file
+        Tag node.syslog
+        DB /var/lib/fluent-bit/data/node-syslog.db
+        DB.Sync normal
+        Storage.Type filesystem
+        Mem_Buf_Limit 5MB
+        Skip_Long_Lines On
+        Read_from_Head Off
+
+    [INPUT]
+        Name tail
+        Path /var/log/kern.log
+        Path_Key log_file
+        Tag node.kernel
+        DB /var/lib/fluent-bit/data/node-kernel.db
+        DB.Sync normal
+        Storage.Type filesystem
+        Mem_Buf_Limit 5MB
+        Skip_Long_Lines On
+        Read_from_Head Off
+
+    [INPUT]
+        Name tail
+        Path /var/log/auth.log
+        Path_Key log_file
+        Tag node.auth
+        DB /var/lib/fluent-bit/data/node-auth.db
+        DB.Sync normal
+        Storage.Type filesystem
+        Mem_Buf_Limit 5MB
+        Skip_Long_Lines On
+        Read_from_Head Off
+
+    [INPUT]
+        Name tail
+        Path /var/log/dmesg
+        Path_Key log_file
+        Tag node.dmesg
+        DB /var/lib/fluent-bit/data/node-dmesg.db
+        DB.Sync normal
+        Storage.Type filesystem
+        Mem_Buf_Limit 5MB
+        Skip_Long_Lines On
+        Read_from_Head Off
+
+    # ── 3. systemd journal（关键系统 unit）──────────
+    [INPUT]
+        Name systemd
+        Tag host.*
+        Path /var/log/journal
+        DB /var/lib/fluent-bit/data/systemd.db
+        DB.Sync normal
+        Read_From_Tail On
+        Max_Entries 5000
+        Lowercase On
+        Strip_Underscores On
+        Threaded On
+        Systemd_Filter _SYSTEMD_UNIT=k3s.service
+        Systemd_Filter _SYSTEMD_UNIT=containerd.service
+        Systemd_Filter _SYSTEMD_UNIT=ssh.service
+        Systemd_Filter _SYSTEMD_UNIT=cron.service
+        Systemd_Filter _SYSTEMD_UNIT=systemd-journald.service
+        Systemd_Filter _SYSTEMD_UNIT=systemd-logind.service
+        Systemd_Filter _SYSTEMD_UNIT=systemd-networkd.service
+        Systemd_Filter _SYSTEMD_UNIT=snapd.service
+        Systemd_Filter _SYSTEMD_UNIT=chrony.service
+        Systemd_Filter _SYSTEMD_UNIT=ufw.service
+
+  filters: |
+    # ── 容器日志：解析 JSON + 附加 k8s 元数据 ───────
+    [FILTER]
+        Name kubernetes
+        Match kube.*
+        Merge_Log On
+        Keep_Log On
+        K8S-Logging.Parser On
+        K8S-Logging.Exclude On
+        Labels On
+        Annotations On
+
+    [FILTER]
+        Name modify
+        Match kube.*
+        Add log_source container
+
+    # ── 节点日志：标记来源 ──────────────────────────
+    [FILTER]
+        Name modify
+        Match node.*
+        Add log_source node
+
+    # ── systemd：MESSAGE -> log，作为 OTLP body ─────
+    [FILTER]
+        Name modify
+        Match host.*
+        Rename message log
+        Add log_source systemd
+
+  outputs: |
+    # 链路：Fluent Bit -> OTel Collector （OTLP/HTTP）-> VictoriaLogs
+    [OUTPUT]
+        Name opentelemetry
+        Match *
+        Host otel-collector.monitoring.svc.cluster.local
+        Port 4318
+        Logs_uri /v1/logs
+        Logs_Body_Key $log
+        Logs_Body_Key_Attributes On
+        Compress gzip
+        Tls Off
+        Retry_Limit False
+        # 下游不可用时最多在磁盘保留 2G 待发送日志
+        Storage.Total_Limit_Size 2G
+
+service:
+  type: ClusterIP
+  port: 2020
+
+# prometheus-operator CRD 已由 victoria-metrics-k8s-stack 前置安装，
+# 开启 ServiceMonitor，由 VM Operator 转换为 VMServiceScrape 供 VMAgent 采集
+serviceMonitor:
+  enabled: true
+  interval: 30s

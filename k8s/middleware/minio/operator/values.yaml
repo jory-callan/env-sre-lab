@@ -1,0 +1,29 @@
+# operator values — MinIO Operator v5.0.18
+# 覆盖 chart 默认值
+operator:
+  image:
+    tag: v5.0.18
+  replicaCount: 1
+  resources:
+    # ──────────────────────────────────────────
+    # 仅 memory 约束，CPU 不做限制:
+    requests:
+      cpu: 0
+      memory: 128Mi
+    limits:
+      cpu: 0
+      memory: 512Mi
+
+# Console 跟随 operator 版本
+console:
+  image:
+    tag: v5.0.18
+  resources:
+    # ──────────────────────────────────────────
+    # 当前环境最低配置（仅 memory，CPU 不做限制）:
+    requests:
+      memory: 128Mi
+    limits:
+      memory: 256Mi
+  ingress:
+    enabled: false  # 我们用独立 Ingress，不走 console 内置

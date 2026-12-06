@@ -1,0 +1,21 @@
+# MetalLB chart values
+# chart 默认拉 quay.io，内网镜像源只映射了 docker.io/gcr/ghcr/k8s，故全部改成 docker.io。
+controller:
+  image:
+    repository: docker.io/metallb/controller
+    pullPolicy: IfNotPresent
+  resources:
+    requests: { cpu: 50m, memory: 64Mi }
+    limits:   { cpu: 200m, memory: 256Mi }
+
+speaker:
+  image:
+    repository: docker.io/metallb/speaker
+    pullPolicy: IfNotPresent
+  resources:
+    requests: { cpu: 50m, memory: 64Mi }
+    limits:   { cpu: 200m, memory: 256Mi }
+
+# 键名是 frrk8s（不是 frr-k8s）
+frrk8s:
+  enabled: false
