@@ -25,3 +25,11 @@ K8s 依赖排序与排障通用规则
 6. 排障原则:
    先用最小命令验证单层能力 (curl / helm pull / kubectl get),
    再判断是网络层、协议层还是控制器层, 不要直接归因服务端
+
+7. ResourceQuota 与 Helm Hook:
+   命名空间启用 ResourceQuota 且强制声明 resources 时, chart 的 hook Job
+   (如 cert-manager startupapicheck) 默认不带 resources, 会 FailedCreate,
+   导致 ArgoCD sync 一直卡在 hook; 必须在 values 显式配置 hook 资源
+   (如 startupapicheck.resources)。
+   另: UI 显示的历史 Sync Error 不等于当前异常, 先对照
+   sync.status / health.status / operationState 再判断是否需处理。
