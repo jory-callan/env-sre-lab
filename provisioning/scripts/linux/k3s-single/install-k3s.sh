@@ -320,6 +320,7 @@ kube-apiserver-arg:
   - "enable-admission-plugins=NodeRestriction"
   - "service-node-port-range=30000-32767"
   - "request-timeout=1m"
+  - "profiling=false"
 
 # ==============================================
 # Controller Manager 配置
