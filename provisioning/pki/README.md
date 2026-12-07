@@ -17,7 +17,8 @@ root-ca (共用, 100 年, CN=pve-minipc Root CA)
 - `root-ca.key` / `root-ca.crt`：共用根 CA。
 - `10-trust-root-ca-linux.sh`：Linux 安装根 CA 到系统信任库。
 - `11-trust-root-ca-macos.sh`：macOS 安装根 CA 到 System keychain。
-- `12-trust-root-ca-windows.ps1`：Windows 安装根 CA 到 LocalMachine\Root（需管理员）。
+- `12-trust-root-ca-windows.ps1`：Windows 安装根 CA 到 LocalMachine\Root（需管理员，非管理员会自动提权）。
+- `12-trust-root-ca-windows.bat`：Windows 双击入口，自动提权并调用上面的 ps1，结束后停住窗口。
 - `01-export-certs.sh`：从各集群导出当前实际生效的证书覆盖本目录副本。
 - `02-check-expiry.sh`：检查本目录所有证书到期时间；有过期或 90 天内到期时退出码为 1（阈值可用 `WARN_DAYS` 覆盖）。
 
@@ -28,7 +29,8 @@ root-ca (共用, 100 年, CN=pve-minipc Root CA)
 ```bash
 bash provisioning/pki/trust-root-ca-linux.sh
 bash provisioning/pki/trust-root-ca-macos.sh
-# Windows: 以管理员运行 powershell -File provisioning\\pki\\trust-root-ca-windows.ps1
+# Windows: 直接双击 12-trust-root-ca-windows.bat（推荐）
+#          或管理员运行 powershell -File provisioning\pki\12-trust-root-ca-windows.ps1
 ```
 
 导出实际生效证书：
