@@ -1,0 +1,143 @@
+业务应用镜像部署测试通用流程
+说明: 聚焦「本地构建镜像 → 部署到 shared 集群 → 验证能跑起来(端口/健康/端到端)」。适用于本机尚未发布、需本地构建的任意容器化应用。业务逻辑/功能测试不在此列。去环境化、可复用, 供 AI agent 直接照做, 无需重复校验环境事实。
+命令前缀 [Mac]=本机执行  [节点]=shared 节点 192.168.5.10 内执行
+
+================================================================
+0. 环境事实 (已验证, 直接采信, 不必再探活)
+================================================================
+  shared 节点   192.168.5.10, amd64, 4C16G, 已装 docker(含 insecure-registries 配置)
+  镜像仓库 zot  192.168.5.103:20000 (纯 HTTP), 根路径可直接 push
+  测试镜像前缀  统一 myimage/ (本机自构建镜像的区分约定)
+  基础镜像      节点无法访问 docker.io, 一律从 zot 拉 docker/<ns>/<repo>:<tag>
+                拉下后 docker tag 成 Dockerfile 里的短名再 build
+  本机是 ARM    不能本机构建; 所有 kubectl/helm/docker 一律 SSH 到节点执行
+  Go 客户端      本机 kubectl/helm 连 6443 报 "no route to host"(curl/ssh 正常)
+                不要浪费时间排查, 直接走 [节点]
+  节点工具      kubectl 已装(用 /etc/rancher/k3s/k3s.yaml); helm 若无则一次性安装
+  入口          infra-gateway/shared (Gateway API), 通配证书 *.shared.internal
+  GitOps        gitea http://192.168.5.103:3000 + argo-cd, 业务 app 走 applicationset
+                测试阶段先 helm 直接部署, 验收通过后再 GitOps 化
+
+  占位符 (阅读时替换):
+    <APP>   应用名            <NS>     测试命名空间(建议 app-<app>-test)
+    <IMG>   镜像全路径        <PORT>   容器端口
+    <HOST>  对外域名
+
+================================================================
+1. 预检 (只读, 2 分钟)
+================================================================
+[节点] 验证 zot 可写 + 基础镜像可拉:
+  docker pull 192.168.5.103:20000/docker/library/busybox:1.38
+  docker tag  192.168.5.103:20000/docker/library/busybox:1.38 \
+               192.168.5.103:20000/myimage/probe:test
+  docker push 192.168.5.103:20000/myimage/probe:test
+  # 成功 = 根路径可写; 失败则改用 docker/myimage/ 前缀并回填 <IMG>
+  docker pull 192.168.5.103:20000/docker/<ns>/<repo>:<tag>   # 基础镜像
+  docker tag  192.168.5.103:20000/docker/<ns>/<repo>:<tag> <短名>
+[节点] 确认目标命名空间不存在或可隔离:
+  kubectl get ns <NS>   # 测试优先新建独立 NS, 不动现有实例
+
+================================================================
+2. 构建 (在节点, 源码排除脏目录)
+================================================================
+[Mac] 同步源码 (务必排除 node_modules/.git/产物):
+  rsync -az --delete --exclude node_modules --exclude .git --exclude docs \
+        -e "ssh -o StrictHostKeyChecking=no" \
+        <本机源码目录>/ root@192.168.5.10:/root/<app>-build/src/
+[节点] 构建 (用短名基础镜像, 产物 tag 到 zot myimage/):
+  cd /root/<app>-build/src
+  docker build -t 192.168.5.103:20000/myimage/<app>:<tag> .
+  坑: 老 docker 无 --progress 参数, 直接 docker build 即可
+
+================================================================
+3. 推送 + 校验 (不靠控制器报错才发现缺件)
+================================================================
+[节点]
+  docker push 192.168.5.103:20000/myimage/<app>:<tag>
+  # 校验 tag 真实存在 (返回 200):
+  curl -s -o /dev/null -w "%{http_code}\n" \
+    -H "Accept: application/vnd.docker.distribution.manifest.v2+json" \
+    http://192.168.5.103:20000/v2/myimage/<app>/manifests/<tag>
+
+================================================================
+4. 部署 (generic-app chart, 隔离命名空间)
+================================================================
+chart: helm-charts/charts/generic-app (0.2.0), 本地 /Users/czw/mygithub/public-repo/helm-charts
+values 关键点 (通用骨架, 按应用裁剪):
+  fullnameOverride: <app>-test        # 固定资源名, 避免与生产同名冲突
+  podTemplate.spec.containers[0]:
+    image: 192.168.5.103:20000/myimage/<app>:<tag>
+    imagePullPolicy: IfNotPresent
+    ports: [{name: http, containerPort: <PORT>}]
+    env: 应用所需环境变量(如 CONFIG_PATH/WORKERS)
+    livenessProbe/readinessProbe: httpGet path=/health port=http
+  service.ports[0]: {name: http, port: 80, targetPort: http}
+  多端口应用(独立 metrics 端口)三处须齐, 缺一监控抓不到:
+    容器 ports + service.ports 都加 metrics 端口
+    monitor: {enabled: true, port: metrics}   # chart 默认 enabled=false, 漏了不生成 ServiceMonitor
+  secrets:                          # 应用配置走 Secret, mountPath=目录(热加载)
+    - name: config
+      mountPath: /app/config        # 目录挂载, 勿用 subPath, 否则热加载失效
+      stringData: { config.yaml: | ... }
+  httpRoute (需对外时):
+    enabled: true
+    hostnames: [<HOST>.shared.internal]
+    parentRefs: [{name: shared, namespace: infra-gateway, sectionName: https}]
+  podDisruptionBudget.enabled: false  # 单副本测试关闭, 避免阻塞
+
+[节点]
+  export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+  # 首次部署前可 helm template 渲染自查
+  helm template <app>-test <chart目录> -f <values路径> -n <NS>
+  helm upgrade --install <app>-test <chart目录> -f <values路径> \
+       -n <NS> --create-namespace
+
+================================================================
+5. 验证 (逐层: 运行 -> 健康 -> 端到端)
+================================================================
+[节点] Pod 就绪 + 无拉取失败:
+  kubectl -n <NS> wait --for=condition=Ready pod -l app.kubernetes.io/instance=<app>-test --timeout=120s
+  kubectl -n <NS> get events --sort-by=.lastTimestamp | tail   # 只看 Failed/Pulling
+  kubectl -n <NS> logs deploy/<app>-test --tail=20
+  取 Pod IP 时加 --field-selector=status.phase=Running, 避免 rollout 期间命中 Terminating 旧 Pod
+[Mac/节点] 健康与业务接口 (对外走域名, 集群内走 ClusterIP):
+  curl -sk --resolve <HOST>.shared.internal:443:192.168.5.251 \
+       https://<HOST>.shared.internal/health
+  curl -X POST ... # 一条真实业务请求, 断言返回码/字段(端到端)
+
+================================================================
+6. 配置热加载验证 (可选, 属功能验证)
+================================================================
+[节点] 改 Secret 新增一项配置, 不重启:
+  kubectl -n <NS> get secret <app>-test-config -o jsonpath='{.data.<key>}' \
+    | base64 -d > /tmp/cfg.yaml && 追加内容
+  kubectl -n <NS> create secret generic <app>-test-config \
+    --from-file=<key>=/tmp/cfg.yaml --dry-run=client -o yaml | kubectl apply -f -
+  坑: kubelet 把 Secret 内容同步进容器有 ~60s 延迟, 睡 60-75s 后再断言,
+      不要因为"立即看没变化"就下结论; 验证后还原配置。
+  断言依据: /health 或日志里的可观测状态发生变化, 且 Pod restartCount 仍为 0。
+
+================================================================
+7. 收尾 (清理测试实例, 保留方法论)
+================================================================
+[节点]
+  helm -n <NS> uninstall <app>-test
+  kubectl delete ns <NS>
+  # 探测镜像若残留(仓库禁匿名 DELETE, 401)可忽略, 不阻塞
+
+================================================================
+8. 通用坑清单 (一次说清, 避免重踩)
+================================================================
+  1) 本机 Go 客户端连 6443 no route to host → 一切走 [节点] SSH
+  2) 节点无 docker.io → 基础镜像必须 zot 拉 + tag 短名
+  3) zot 纯 HTTP → 依赖节点 docker 的 insecure-registries(已配好)
+  4) 本机构建产物是 ARM → 只能在 x86 节点构建
+  5) Secret/ConfigMap 用目录挂载(勿 subPath), 热加载才生效
+  6) kubelet 同步 Secret 内容 ~60s, 热加载断言前必须等待
+  7) 多副本/多进程应用的 /metrics 若为单进程快照, 抓取会随机漏计数,
+     需应用侧聚合或打 worker 标签后 sum(); 单进程无此问题
+  8) 冷缓存: 首次拉镜像分钟级, ContainerCreating 属正常, 先看 events
+  9) 镜像/配置用不可变 tag 与固定资源名, 便于回滚与复现
+  10) 覆盖同名 tag 重推镜像后, containerd 仍缓存旧 digest (IfNotPresent 不重拉)
+      → ctr -n k8s.io images remove <镜像> 后删 Pod 触发重拉; 核对 Pod imageID 是否新 digest
+  11) chart 里 monitor/ingress 等开关默认关闭, 需要时显式 enabled:true

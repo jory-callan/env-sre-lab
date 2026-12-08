@@ -2,6 +2,8 @@
 
 在 shared 节点（VM 110 / 192.168.5.10）安装 ArgoCD 并接入 `gitops-infra` 仓库。**只做引导，不装 k3s，不装业务应用**。
 
+引导完成，集群健康后，就不再使用
+
 ## 执行位置
 
 **本机执行，SSH 到 shared**（与 `ansible/pve`、`ansible/lb` 一致）。不在 shared 内部执行。
