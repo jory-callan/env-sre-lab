@@ -62,14 +62,14 @@ uci set dropbear.@dropbear[0].Port='22'
 
 # ---------- dnsmasq 静态解析 ----------
 uci -q delete dhcp.@dnsmasq[0].address
-uci add_list dhcp.@dnsmasq[0].address='/demo.internal/192.168.5.250'
+uci add_list dhcp.@dnsmasq[0].address='/svc.internal/192.168.5.250'
 uci add_list dhcp.@dnsmasq[0].address='/shared.internal/192.168.5.251'
 uci add_list dhcp.@dnsmasq[0].address='/dev.internal/192.168.5.252'
 uci add_list dhcp.@dnsmasq[0].address='/staging.internal/192.168.5.253'
 uci add_list dhcp.@dnsmasq[0].address='/prod.internal/192.168.5.254'
 uci add_list dhcp.@dnsmasq[0].address='/router.internal/192.168.5.1'
 
-# ---------- 静态租约（默认注释，需要时取消注释并填 MAC）----------
+# ---------- 静态租约 ----------
 # uci add dhcp host
 # uci set dhcp.@host[-1].name='demo'
 # uci set dhcp.@host[-1].ip='192.168.5.250'

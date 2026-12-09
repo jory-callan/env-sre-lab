@@ -26,4 +26,3 @@ log
 # bin
 helm
 *.tgz
-!helm-chart-*.tgz
