@@ -1,0 +1,28 @@
+---
+# 安装上级目录（provisioning/pki）的 root-ca.crt 到远端 Linux 系统信任库
+# 用法: ./run.sh  （或 ansible-playbook install-root-ca.yml）
+# 支持 Debian/Ubuntu、RHEL/Fedora；macOS / Windows 用 11- / 12- 脚本。
+
+- name: 安装 root-ca 根证书
+  hosts: linux
+  become: true
+  vars:
+    root_ca_name: pve-minipc-root-ca
+    root_ca_src: "{{ playbook_dir }}/../root-ca.crt"
+  tasks:
+    - name: 复制根证书到系统信任目录
+      ansible.builtin.copy:
+        src: "{{ root_ca_src }}"
+        dest: >-
+          {{ (ansible_os_family == 'RedHat')
+             | ternary('/etc/pki/ca-trust/source/anchors/' ~ root_ca_name ~ '.crt',
+                       '/usr/local/share/ca-certificates/' ~ root_ca_name ~ '.crt') }}
+        mode: "0644"
+      notify: 刷新系统信任库
+
+  handlers:
+    - name: 刷新系统信任库
+      ansible.builtin.command: >-
+        {{ (ansible_os_family == 'RedHat')
+           | ternary('update-ca-trust', 'update-ca-certificates') }}
+      changed_when: true
