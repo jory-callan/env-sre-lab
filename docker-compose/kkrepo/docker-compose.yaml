@@ -1,0 +1,104 @@
+services:
+  # MySQL backend. Not published on the host; kkrepo reaches it through
+  # net-shared by container name.
+  mysql:
+    image: mysql:8.0.36
+    container_name: kkrepo-mysql
+    restart: unless-stopped
+    environment:
+      TZ: 'Asia/Shanghai'
+      # Credentials come from .env; Admin123 is the fallback password
+      MYSQL_ROOT_PASSWORD: '${KKREPO_MYSQL_ROOT_PASSWORD:-Admin123}'
+      MYSQL_DATABASE: '${KKREPO_MYSQL_DATABASE:-kkrepo}'
+      MYSQL_USER: '${KKREPO_MYSQL_USER:-kkrepo}'
+      MYSQL_PASSWORD: '${KKREPO_MYSQL_PASSWORD:-Admin123}'
+    volumes:
+      # Read-only host clock, keeps the container time in sync
+      - /etc/localtime:/etc/localtime:ro
+      - ${ROOT_DIR}/mysql:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$${MYSQL_ROOT_PASSWORD} --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    networks:
+      - net-shared
+
+  # Fixes ownership of the blob store before the app starts. The JVM image
+  # runs as 999:999 (Native as 1002:1001) and cannot chown its own volume.
+  app-data-perms:
+    image: alpine:3.20
+    container_name: kkrepo-data-perms
+    user: root
+    environment:
+      KKREPO_RUNTIME: '${KKREPO_RUNTIME:-jvm}'
+    volumes:
+      - ${ROOT_DIR}/data:/data
+    command:
+      - sh
+      - -ec
+      - |
+        case "$${KKREPO_RUNTIME}" in
+          jvm) owner="999:999" ;;
+          native) owner="1002:1001" ;;
+          *) echo "Unsupported KKREPO_RUNTIME: $${KKREPO_RUNTIME}" >&2; exit 1 ;;
+        esac
+        mkdir -p /data/blobs
+        chown -R "$${owner}" /data
+    network_mode: none
+    restart: 'no'
+
+  kkrepo:
+    image: ghcr.io/klboke/kkrepo:${KKREPO_IMAGE_TAG:-1.5.2}
+    container_name: kkrepo
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      app-data-perms:
+        condition: service_completed_successfully
+    environment:
+      TZ: 'Asia/Shanghai'
+      KKREPO_DATABASE_TYPE: mysql
+      SPRING_DATASOURCE_URL: jdbc:mysql://kkrepo-mysql:3306/${KKREPO_MYSQL_DATABASE:-kkrepo}?useUnicode=true&characterEncoding=utf8&useSSL=false&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true
+      SPRING_DATASOURCE_USERNAME: '${KKREPO_MYSQL_USER:-kkrepo}'
+      SPRING_DATASOURCE_PASSWORD: '${KKREPO_MYSQL_PASSWORD:-Admin123}'
+      # Signing secrets for stored credentials and API-key payloads
+      KKREPO_CREDENTIAL_SECRET: '${KKREPO_CREDENTIAL_SECRET:-kkrepo-credential-secret-change-me-0123456789}'
+      KKREPO_API_KEY_PAYLOAD_SECRET: '${KKREPO_API_KEY_PAYLOAD_SECRET:-kkrepo-api-key-payload-secret-change-me-0123456789}'
+      KKREPO_FILE_BASE_DIR: ${KKREPO_FILE_BASE_DIR:-/var/lib/kkrepo/blobs}
+      # Upper bound for multipart parts (artifact uploads)
+      SERVER_TOMCAT_MAX_PART_COUNT: '${KKREPO_TOMCAT_MAX_PART_COUNT:-200}'
+    ports:
+      # 19090 = web UI (/admin, /browse), 19091 = management (/actuator)
+      - '${KKREPO_HTTP_PORT:-19090}:8080'
+      - '${KKREPO_MANAGEMENT_PORT:-19091}:8081'
+    volumes:
+      - ${ROOT_DIR}/data:/var/lib/kkrepo
+    networks:
+      - net-shared
+
+  # The app image has no shell/wget (and Native has no shell at all), so the
+  # readiness probe lives in a separate container. `docker compose ps` shows
+  # this service as the stack health indicator.
+  kkrepo-health:
+    image: alpine:3.20
+    container_name: kkrepo-health
+    init: true
+    depends_on:
+      - kkrepo
+    command: ["sleep", "infinity"]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://kkrepo:8081/actuator/health/readiness >/dev/null"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+    networks:
+      - net-shared
+    restart: unless-stopped
+
+networks:
+  net-shared:
+    external: true

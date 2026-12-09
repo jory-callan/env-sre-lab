@@ -1,0 +1,50 @@
+services:
+  # One-shot helper: the image runs as UID/GID 1000, but Docker creates a
+  # missing bind-mount directory as root. Fix ownership before step-ca starts.
+  init-data:
+    image: smallstep/step-ca:0.30.2
+    user: "0:0"
+    entrypoint: ["/bin/sh", "-c", "chown -R 1000:1000 /home/step"]
+    volumes:
+      - ${ROOT_DIR}/data:/home/step
+    restart: "no"
+
+  step-ca:
+    container_name: step-ca
+    # Pinned to v0.30.2 (latest release)
+    image: smallstep/step-ca:0.30.2
+    restart: always
+    depends_on:
+      init-data:
+        condition: service_completed_successfully
+    networks:
+      - net-shared
+    # Port 9000 is also used by the minio console and questdb; run only one
+    # of those stacks on the same host or change the host side here.
+    ports:
+      - "9000:9000"
+    volumes:
+      # CA config, root/intermediate certs, keys and Badger DB live here.
+      - ${ROOT_DIR}/data:/home/step
+    environment:
+      - TZ=Asia/Shanghai
+      # First-boot initialization (ignored once data/config/ca.json exists).
+      - DOCKER_STEPCA_INIT_NAME=${STEPCA_NAME:-lab-ca}
+      # Every name/IP clients use to reach the CA must be listed here,
+      # otherwise ACME TLS verification fails.
+      - DOCKER_STEPCA_INIT_DNS_NAMES=${STEPCA_DNS_NAMES:-step-ca,localhost,127.0.0.1}
+      - DOCKER_STEPCA_INIT_ACME=true
+      - DOCKER_STEPCA_INIT_PROVISIONER_NAME=${STEPCA_PROVISIONER:-acme}
+      - DOCKER_STEPCA_INIT_PASSWORD=${STEPCA_PASSWORD:-Admin123}
+      - DOCKER_STEPCA_INIT_ADDRESS=:9000
+      - DOCKER_STEPCA_INIT_SSH=false
+    healthcheck:
+      test: ["CMD", "step", "ca", "health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+networks:
+  net-shared:
+    external: true

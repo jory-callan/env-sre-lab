@@ -1,0 +1,26 @@
+services:
+  zot:
+    # Root image (default). v2.1.24 also offers a nonroot variant, which
+    # would need the data directory chowned to UID 65532.
+    image: ghcr.io/project-zot/zot:v2.1.24
+    container_name: zot
+    restart: always
+    # config.json uses relative paths (./zot-data, ./htpasswd), so the
+    # process must run with the data directory as its working directory
+    working_dir: /data/zot
+    command: ['serve', '/data/zot/config.json']
+    volumes:
+      # Read-only host clock, keeps the container time in sync
+      - /etc/localtime:/etc/localtime:ro
+      # Config comes from this repo; only the registry data is mounted in
+      - ./config.json:/data/zot/config.json:ro
+      - ./htpasswd:/data/zot/htpasswd:ro
+      - ${ROOT_DIR}/zot-data:/data/zot/zot-data
+    ports:
+      - '${ZOT_HTTP_PORT:-5000}:5000'
+    networks:
+      - net-shared
+
+networks:
+  net-shared:
+    external: true

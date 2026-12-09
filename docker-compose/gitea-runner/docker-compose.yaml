@@ -1,0 +1,51 @@
+services:
+  # Runner data is owned by UID 1000 (git) inside the container.
+  data-perms:
+    image: alpine:3.20
+    container_name: gitea-runner-data-perms
+    user: root
+    volumes:
+      - ${ROOT_DIR}/runner:/runner
+    command:
+      - sh
+      - -ec
+      - |
+        mkdir -p /runner
+        chown -R 1000:1000 /runner
+    network_mode: none
+    restart: 'no'
+
+  gitea-runner:
+    image: gitea/runner:6.2.0-dind
+    container_name: gitea-runner
+    restart: always
+    depends_on:
+      data-perms:
+        condition: service_completed_successfully
+    environment:
+      TZ: 'Asia/Shanghai'
+      # Registration goes over the shared network, independent of the public
+      # https URL. Override with https://gitea.svc.internal if Gitea is remote.
+      GITEA_INSTANCE_URL: '${GITEA_INSTANCE_URL:-http://gitea:3000}'
+      # Required for first start: Site Administration -> Actions -> Runners.
+      # After registration the .runner file keeps the runner working.
+      GITEA_RUNNER_REGISTRATION_TOKEN: '${GITEA_RUNNER_REGISTRATION_TOKEN:-}'
+      GITEA_RUNNER_NAME: '${GITEA_RUNNER_NAME:-gitea-runner}'
+      # host:host runs steps inside the runner container (uses its dind)
+      GITEA_RUNNER_LABELS: '${GITEA_RUNNER_LABELS:-ubuntu-latest:docker://gitea/runner-images:ubuntu-latest,host:host}'
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      # Let the bundled daemon push to HTTP registries (zot)
+      - ./runner-daemon.json:/etc/docker/daemon.json:ro
+      # Holds the .runner registration file
+      - ${ROOT_DIR}/runner:/data
+      # Bundled Docker daemon data for job containers
+      - ${ROOT_DIR}/runner-docker:/var/lib/docker
+    # The -dind image runs its own Docker daemon; requires privileged
+    privileged: true
+    networks:
+      - net-shared
+
+networks:
+  net-shared:
+    external: true

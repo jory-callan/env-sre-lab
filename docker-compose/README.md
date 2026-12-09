@@ -30,8 +30,13 @@ git), all images version-pinned.
 | minio | quay.io/minio/aistor/minio:RELEASE.2026-09-19T17-05-25Z | 9000 console, 9001 S3 | community image was withdrawn; this is MinIO's official successor |
 | nginx | nginx:1.28.0 | 80, 443 | `anotherconfig/` is an alternative config set, not mounted |
 | acme.sh | neilpang/acme.sh:3.1.6 | host mode | |
+| step-ca | smallstep/step-ca:0.30.2 | 9000 | internal ACME CA (PVE/VM certs); shares 9000 with minio/questdb |
 | questdb | questdb/questdb:9.4.0 | 8812, 9000, 9003, 9009 | |
 | mirrorproxy | kudang/mirrorproxy:1.4.2 | 3000 | |
+| kkrepo | ghcr.io/klboke/kkrepo:1.5.2 | 19090 UI, 19091 management | Nexus CE alternative; bundled MySQL 8.0 backend |
+| gitea | gitea/gitea:28.4.0 | 3000 UI, 2222 SSH | Git hosting, SQLite; external `https://gitea.svc.internal` |
+| gitea-runner | gitea/runner:6.2.0-dind | - | Actions runner (dind), auto-registers with a token |
+| zot-oci-registry | ghcr.io/project-zot/zot:v2.1.24 | 5000 | OCI registry; external `https://zot.svc.internal` |
 | monitor | VictoriaLogs + Fluent Bit + Grafana + VictoriaMetrics | 9428, 8428, 2020, 3000 | see `monitor/README.md` |
 
 Some stacks share host ports by design (e.g. both MySQL versions map
@@ -43,4 +48,7 @@ Some stacks share host ports by design (e.g. both MySQL versions map
 bash stacks/create-network.sh          # once per host
 cd stacks/mysql-8.4 && docker compose up -d
 cd stacks/monitor && bash tools/start-all.sh
+
+# gitea + admin + runner + zot in one shot (on the Docker host)
+./bootstrap.sh
 ```

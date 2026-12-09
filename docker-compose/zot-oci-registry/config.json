@@ -4,18 +4,18 @@
     "rootDirectory": "./zot-data",
     "dedupe": true,
     "gc": true,
-    "gcDelay": "1h",
-    "gcInterval": "24h"
+    "gcDelay": "6h",
+    "gcInterval": "24h",
+    "gcTimeWindow": "02:00-05:00",
+    "hydrateBlobOnRead": true
   },
   "http": {
     "address": "0.0.0.0",
-    "port": "20000",
+    "port": "5000",
     "realm": "zot",
     "compat": ["docker2s2"],
     "auth": {
-      "htpasswd": {
-        "path": "./htpasswd"
-      },
+      "htpasswd": {"path": "./htpasswd"},
       "failDelay": 3
     },
     "accessControl": {
@@ -24,14 +24,8 @@
           "anonymousPolicy": ["read", "create", "update"],
           "defaultPolicy": ["read"],
           "policies": [
-            {
-              "users": ["ci"],
-              "actions": ["read", "create", "update"]
-            },
-            {
-              "users": ["dev"],
-              "actions": ["read", "create"]
-            }
+            {"users": ["ci"], "actions": ["read", "create", "update"]},
+            {"users": ["dev"], "actions": ["read", "create"]}
           ]
         }
       },
@@ -41,60 +35,20 @@
       }
     }
   },
-  "log": {
-    "level": "info"
-  },
+  "log": {"level": "info"},
   "extensions": {
-    "search": {
-      "enable": true
-    },
-    "ui": {
-      "enable": true
-    },
+    "search": {"enable": true},
+    "ui": {"enable": true},
     "sync": {
       "enable": true,
       "registries": [
-		  {
-			"urls": ["https://docker.1ms.run"],
-			"tlsVerify": true,
-			"onDemand": true,
-			"manifestCheckInterval": "720h",
-			"platforms": ["linux/amd64", "linux/arm64"],
-			"content": [{"prefix": "**", "destination": "/docker"}]
-		  },
-		  {
-			"urls": ["https://k8s.nju.edu.cn"],
-			"tlsVerify": true,
-			"onDemand": true,
-			"manifestCheckInterval": "720h",
-			"platforms": ["linux/amd64", "linux/arm64"],
-			"content": [{"prefix": "**", "destination": "/k8s"}]
-		  },
-		  {
-			"urls": ["https://quay.nju.edu.cn"],
-			"tlsVerify": true,
-			"onDemand": true,
-			"manifestCheckInterval": "720h",
-			"platforms": ["linux/amd64", "linux/arm64"],
-			"content": [{"prefix": "**", "destination": "/quay"}]
-		  },
-		  {
-			"urls": ["https://ghcr.nju.edu.cn"],
-			"tlsVerify": true,
-			"onDemand": true,
-			"manifestCheckInterval": "720h",
-      "platforms": ["linux/amd64", "linux/arm64"],
-			"content": [{"prefix": "**", "destination": "/ghcr"}]
-		  },
-		  {
-			"urls": ["https://gcr.nju.edu.cn"],
-			"tlsVerify": true,
-			"onDemand": true,
-			"manifestCheckInterval": "720h",
-			"platforms": ["linux/amd64", "linux/arm64"],
-			"content": [{"prefix": "**", "destination": "/gcr"}]
-		  }
-		]
+        {"urls": ["https://docker.1ms.run"], "onDemand": true, "stream": true, "maxConcurrentStreams": 32, "tlsVerify": true, "manifestCheckInterval": "720h", "platforms": ["linux/amd64", "linux/arm64"], "content": [{"prefix": "**", "destination": "/docker"}], "syncTimeout": "20m"},
+        {"urls": ["https://k8s.nju.edu.cn"], "onDemand": true, "stream": true, "maxConcurrentStreams": 32, "tlsVerify": true, "manifestCheckInterval": "720h", "platforms": ["linux/amd64", "linux/arm64"], "content": [{"prefix": "**", "destination": "/k8s"}], "syncTimeout": "20m"},
+        {"urls": ["https://quay.nju.edu.cn"], "onDemand": true, "tlsVerify": true, "manifestCheckInterval": "720h", "platforms": ["linux/amd64", "linux/arm64"], "content": [{"prefix": "**", "destination": "/quay"}]},
+        {"urls": ["https://ghcr.nju.edu.cn"], "onDemand": true, "tlsVerify": true, "manifestCheckInterval": "720h", "platforms": ["linux/amd64", "linux/arm64"], "content": [{"prefix": "**", "destination": "/ghcr"}]},
+        {"urls": ["https://gcr.nju.edu.cn"], "onDemand": true, "tlsVerify": true, "manifestCheckInterval": "720h", "platforms": ["linux/amd64", "linux/arm64"], "content": [{"prefix": "**", "destination": "/gcr"}]},
+        {"urls": ["https://mcr.nju.edu.cn"], "onDemand": true, "tlsVerify": true, "manifestCheckInterval": "720h", "platforms": ["linux/amd64", "linux/arm64"], "content": [{"prefix": "**", "destination": "/mcr"}]}
+      ]
     }
   }
 }

@@ -1,0 +1,52 @@
+services:
+  # Fixes ownership of the bind mount before the git (UID 1000) process
+  # starts.
+  data-perms:
+    image: alpine:3.20
+    container_name: gitea-data-perms
+    user: root
+    volumes:
+      - ${ROOT_DIR}/gitea:/gitea
+    command:
+      - sh
+      - -ec
+      - |
+        mkdir -p /gitea
+        chown -R 1000:1000 /gitea
+    network_mode: none
+    restart: 'no'
+
+  gitea:
+    image: gitea/gitea:${GITEA_IMAGE_TAG:-28.4.0}
+    container_name: gitea
+    restart: always
+    depends_on:
+      data-perms:
+        condition: service_completed_successfully
+    environment:
+      TZ: 'Asia/Shanghai'
+      # Run as the default git user (1000); matches data-perms above
+      USER_UID: '1000'
+      USER_GID: '1000'
+      # Keep the Windows install layout: work dir /data/gitea, custom/conf
+      # and data/ below it, so the existing app.ini and repositories are reused
+      GITEA_WORK_DIR: '/data/gitea'
+      # Image defaults this to /data/gitea; the old install keeps custom/
+      # (templates, conf/app.ini) under the work dir
+      GITEA_CUSTOM: '/data/gitea/custom'
+    volumes:
+      # Read-only host clock, keeps the container time in sync
+      - /etc/localtime:/etc/localtime:ro
+      # Config comes from this repo, data from the stack/data directory
+      - ./conf/app.ini:/data/gitea/custom/conf/app.ini:ro
+      - ${ROOT_DIR}/gitea:/data/gitea
+    ports:
+      # 3000 = web UI + HTTP git, 2222 = SSH git (22 is taken by the host sshd)
+      - '${GITEA_HTTP_PORT:-3000}:3000'
+      - '${GITEA_SSH_PORT:-2222}:22'
+    networks:
+      - net-shared
+
+networks:
+  net-shared:
+    external: true
