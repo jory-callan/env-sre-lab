@@ -1,0 +1,10 @@
+{
+{% if docker_mode == 'mirror' %}
+  "insecure-registries": ["{{ zot }}"],
+{% endif %}
+  "live-restore": true,
+  "log-opts": {
+    "max-size": "50m",
+    "max-file": "5"
+  }
+}

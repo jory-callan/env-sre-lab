@@ -1,0 +1,177 @@
+---
+# =============================================================================
+# install.yml - 安装 Docker，可选配置 zot subpath 镜像加速
+# 用法: ./run.sh install   # 只安装 Docker，不配置镜像源
+#       ./run.sh mirror    # 安装 Docker 并配置镜像源 (默认)
+#       (或 ansible-playbook -i inventory.ini install.yml -e docker_mode=install)
+# 内容: apt 依赖 -> Docker CE(阿里云)仓库 -> compose plugin -> docker.io
+#       -> enable/start -> [mirror 模式] hosts.toml/daemon.json 镜像源 -> 校验
+# 前提: Ubuntu/Debian；mirror 模式要求 Docker >= 25 且启用 containerd image store
+# 说明: containerd image store 下 registry mirror 从 /etc/docker/certs.d 读取,
+#       daemon.json 的 registry-mirrors 不生效; 编辑 hosts.toml 无需重启 docker.
+# /etc/docker/certs.d/ (仅 mirror 模式)
+# ├── docker.io
+# │   └── hosts.toml
+# ├── gcr.io
+# │   └── hosts.toml
+# ├── ghcr.io
+# │   └── hosts.toml
+# ├── quay.io
+# │   └── hosts.toml
+# └── registry.k8s.io
+#     └── hosts.toml
+# cat /etc/docker/certs.d/docker.io/hosts.toml
+# server = "http://192.168.5.103:20000/v2/docker"
+# override_path = true
+# capabilities = ["pull", "resolve"]
+# =============================================================================
+- name: Install and configure Docker mirrors
+  hosts: all
+  become: true
+
+  vars:
+    # install = 只装 Docker; mirror = 装 Docker + 配置 zot 镜像源
+    docker_mode: mirror
+    zot: "zot.svc.internal"
+    docker_apt_mirror: "https://mirrors.aliyun.com/docker-ce/linux/ubuntu"
+    docker_arch: >-
+      {{ 'amd64' if ansible_architecture == 'x86_64'
+         else ('arm64' if ansible_architecture == 'aarch64'
+               else ansible_architecture) }}
+    mirrors:
+      - { host: docker.io,        path: /v2/docker }
+      - { host: ghcr.io,          path: /v2/ghcr }
+      - { host: gcr.io,           path: /v2/gcr }
+      - { host: quay.io,          path: /v2/quay }
+      - { host: registry.k8s.io,  path: /v2/k8s }
+
+  tasks:
+    - name: Validate docker_mode
+      assert:
+        that: docker_mode in ['install', 'mirror']
+        fail_msg: "docker_mode 必须是 install 或 mirror，当前: {{ docker_mode }}"
+        quiet: true
+
+    - name: Install apt prerequisites
+      apt:
+        name: [ca-certificates, curl, gnupg]
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Ensure apt keyrings directory
+      file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: '0755'
+
+    # 阿里云镜像替代 download.docker.com；已存在则跳过
+    - name: Add Docker CE GPG key (Aliyun mirror)
+      shell: |
+        set -o pipefail
+        curl -fsSL {{ docker_apt_mirror }}/gpg \
+          | gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+        chmod a+r /etc/apt/keyrings/docker.gpg
+      args:
+        creates: /etc/apt/keyrings/docker.gpg
+        executable: /bin/bash
+
+    - name: Add Docker CE apt repository (Aliyun mirror)
+      copy:
+        dest: /etc/apt/sources.list.d/docker.list
+        mode: '0644'
+        content: |
+          deb [arch={{ docker_arch }} signed-by=/etc/apt/keyrings/docker.gpg] {{ docker_apt_mirror }} {{ ansible_distribution_release }} stable
+      register: docker_repo
+
+    - name: Update apt cache for Docker CE repository
+      apt:
+        update_cache: true
+      when: docker_repo.changed
+
+    - name: Install Docker
+      apt:
+        name: docker.io
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Install docker-compose-plugin
+      apt:
+        name: docker-compose-plugin
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Enable and start Docker
+      systemd:
+        name: docker
+        enabled: true
+        state: started
+
+    - name: Verify docker compose plugin
+      command: docker compose version
+      register: compose_version
+      changed_when: false
+
+    - name: Read Docker storage driver
+      command: docker info --format {% raw %}'{{.Driver}}'{% endraw %}
+      register: docker_driver
+      changed_when: false
+
+    - name: Require containerd image store (Docker >= 25)
+      assert:
+        that: docker_driver.stdout | trim == 'overlayfs'
+        fail_msg: >-
+          需要 Docker Engine 25+ 且启用 containerd image store，
+          当前 Driver={{ docker_driver.stdout | trim }}
+        success_msg: "containerd image store enabled"
+      when: docker_mode == 'mirror'
+
+    - name: Create /etc/docker/certs.d/<registry>
+      file:
+        path: "/etc/docker/certs.d/{{ item.host }}"
+        state: directory
+        mode: '0755'
+      loop: "{{ mirrors }}"
+      when: docker_mode == 'mirror'
+
+    - name: Write hosts.toml (mirror as server, no upstream fallback)
+      copy:
+        dest: "/etc/docker/certs.d/{{ item.host }}/hosts.toml"
+        mode: '0644'
+        content: |
+          server = "http://{{ zot }}{{ item.path }}"
+          override_path = true
+          capabilities = ["pull", "resolve"]
+      loop: "{{ mirrors }}"
+      when: docker_mode == 'mirror'
+
+    # 只写必要的非默认项；其余交给 Docker 默认值。
+    # insecure-registries 只填 host:port，不带 http://；zot 目前是 HTTP。
+    - name: Write daemon.json
+      template:
+        src: templates/daemon.json.j2
+        dest: /etc/docker/daemon.json
+        mode: '0644'
+      register: daemon_cfg
+
+    # daemon.json 变更需要重启；hosts.toml 变更不需要
+    - name: Restart Docker when daemon.json changed
+      systemd:
+        name: docker
+        state: restarted
+      when: daemon_cfg.changed
+
+    - name: Report docker
+      debug:
+        msg:
+          - "mode: {{ docker_mode }}"
+          - "docker: {{ docker_driver.stdout | trim }}"
+          - "compose: {{ compose_version.stdout | trim }}"
+
+    - name: Report mirrors
+      debug:
+        msg: "mirror: http://{{ zot }}{{ item.path }}"
+      loop: "{{ mirrors }}"
+      when: docker_mode == 'mirror'
