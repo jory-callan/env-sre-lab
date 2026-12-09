@@ -1,6 +1,6 @@
 # PVE 虚拟机编排（Terraform）
 
-管理 1 台 LB（VM 100）+ 3 台 k3s 底座节点（VM 110/120/130）。全部从模板 901 full clone，显式声明所有 VM 级参数，不依赖模板继承值。k3s 节点只创建 VM + 静态 IP，不装 k3s（后续任务）。
+管理 1 台 LB（VM 100）+ 1 台服务型 VM（VM 150）+ 3 台 k3s 底座节点（VM 110/120/130）。全部从模板 901 full clone，显式声明所有 VM 级参数，不依赖模板继承值。k3s 节点只创建 VM + 静态 IP，不装 k3s（后续任务）。
 
 ## 插件
 
@@ -54,6 +54,7 @@ pve_api_token = "terraform-prov@pve!terraform-token=<secret>"
 | `vm_root_password` | `root` | cloud-init 注入的 root 密码 |
 | `gateway` | `192.168.5.1` | 网关 |
 | `lb` | `{ip="192.168.5.251", vmid=100, template_id=901, cores=1, memory=1024}` | LB 规格 |
+| `svc` | `{ip="192.168.5.9", vmid=150, template_id=901, cores=2, memory=4096, disk_size=100, boot_order=13}` | 服务型 VM `vm-svc`，系统盘从模板 60G 扩到 100G |
 | `k3s_nodes` | shared `110/4c/16G/.10`、staging `120/2c/8G/.30`、prod `130/2c/8G/.40` | 3 台 k3s 底座（key 即 `vm-<key>` 主机名，boot_order 10/11/12） |
 
 修改 IP / VMID / 规格改 `lb` 对象，改完必须 `terraform plan` 确认影响范围。
@@ -64,7 +65,8 @@ pve_api_token = "terraform-prov@pve!terraform-token=<secret>"
 |---|---|
 | `providers.tf` | provider 版本与连接（token 从变量注入） |
 | `variables.tf` | 变量定义与默认值，含 `k3s_nodes` 三台规格表 |
-| `main.tf` | LB + `k3s` 资源（for_each）：clone 901、CPU/机型/BIOS/EFI/startup/cloud-init/网卡 |
+| `locals.tf` | `locals.vm_nodes`：把 `lb` / `svc` / `k3s_nodes` 归一成节点表（key 即实例名），新增节点只改这里 |
+| `nodes.tf` | 单一 `nodes` 资源（for_each）：clone 901、CPU/机型/BIOS/EFI/可选磁盘扩容/startup/cloud-init/网卡 |
 | `outputs.tf` | 输出 `lb` 和 `k3s_nodes`（vmid/name/ip/cores/memory） |
 | `terraform.tfvars` | 本地敏感值（不入库） |
 | `.terraformrc` | 本地插件镜像路径 |
@@ -72,8 +74,9 @@ pve_api_token = "terraform-prov@pve!terraform-token=<secret>"
 
 ## 关键约定
 
-- **显式声明优先**：clone 只复制磁盘内容；`cpu.type` / `machine` / `bios` / `efi_disk` / `scsi_hardware` 全部在 `main.tf` 写明。provider 默认是 `qemu64` / `pc` / `seabios`，不写就会被覆盖到默认值。
+- **显式声明优先**：clone 只复制磁盘内容；`cpu.type` / `machine` / `bios` / `efi_disk` / `scsi_hardware` 全部在 `nodes.tf` 写明。provider 默认是 `qemu64` / `pc` / `seabios`，不写就会被覆盖到默认值。
 - **不要声明 `disk` 块**：clone 场景下 `disk.interface` 必填、`size` 默认 8，可能重建/缩容系统盘。磁盘参数（60G、discard=on、iothread=1）由模板 901 固化。
+  唯一例外是 `vm-svc`：为把系统盘扩到 100G，显式声明 `disk` 且 `interface=scsi0`、`size=100`（只增不减），其余参数与模板保持一致。
 - **启动顺序**：`startup { order=1, up_delay=300, down_delay=300 }`；`on_boot=true`，宿主机重启后自启。
 - **apply 不要中途 kill**：full clone 60G 需要时间，中断会留下残缺 VM（配置建好、资源没应用），之后会撞 "already exists"。
 - **guest 侧配置不归 terraform 管**：251 由 cloud-init 开机前静态注入；252-254 VIP + haproxy + 系统优化由 `../ansible/lb` 负责。terraform 重建 VM 后需重跑 `../ansible/lb/run.sh install`。

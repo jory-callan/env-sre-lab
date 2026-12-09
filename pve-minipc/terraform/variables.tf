@@ -47,6 +47,28 @@ variable "lb" {
   }
 }
 
+# 服务型虚拟机 vm-svc: 独立承载通用服务, 同样从 901 full clone
+variable "svc" {
+  type = object({
+    ip          = string
+    vmid        = number
+    template_id = number
+    cores       = number
+    memory      = number
+    disk_size   = number # 系统盘目标大小 GB, 需大于模板 901 的 60G
+    boot_order  = number
+  })
+  default = {
+    ip          = "192.168.5.9"
+    vmid        = 150
+    template_id = 901
+    cores       = 2
+    memory      = 4096
+    disk_size   = 100
+    boot_order  = 13
+  }
+}
+
 # k3s 节点: 只创建 VM + 静态 IP
 variable "k3s_nodes" {
   description = "k3s 节点规格表 (shared / staging / prod)"
