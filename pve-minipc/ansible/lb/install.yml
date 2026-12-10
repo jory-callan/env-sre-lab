@@ -1,8 +1,9 @@
 # =============================================================================
-# install.yml - LB VM 基础优化 + VIP 251-254 绑定 + HAProxy 部署
+# install.yml - LB VM 基础优化 + VIP 250-254 绑定 + svc.internal 证书 + HAProxy 部署
 # 用法: cd pve-minipc/ansible/lb && ansible-playbook -i inventory.ini install.yml
-# 幂等: 重跑安全; VIP 配置无变化不 netplan apply; haproxy 配置无变化不 reload
-# 前置: LB 主 IP 251 由 cloud-init 开机前确定, 可 SSH (见 terraform)
+# 幂等: 重跑安全; VIP 配置无变化不 netplan apply; haproxy cfg/证书无变化不 reload
+# 前置: LB 管理 IP 251 由 cloud-init 开机前确定, 可 SSH (见 terraform)
+# .250 = *.svc.internal L7 TLS 终结; .251-254 = 各环境 L4 透传
 # =============================================================================
 - name: LB baseline + VIP + HAProxy
   hosts: lb
@@ -53,7 +54,7 @@
       changed_when: false
       failed_when: iface_probe.stdout | trim == ''
 
-    - name: Deploy VIP netplan (251-254, idempotent)
+    - name: Deploy VIP netplan (250-254, idempotent)
       template:
         src: templates/lb-vips.yaml.j2
         dest: /etc/netplan/60-lb-vips.yaml
@@ -66,15 +67,52 @@
       command: netplan apply
       when: vip_cfg.changed
 
-    - name: Verify all VIPs bound
+    - name: Verify all VIPs bound (250 = svc.internal L7, 251-254 = L4)
       shell: |
-        for ip in 251 252 253 254; do
+        for ip in 250 251 252 253 254; do
           ip -4 addr show | grep -q "192.168.5.${ip}/24" || { echo "MISSING 192.168.5.${ip}"; exit 1; }
         done
-        echo "VIP 251-254 all bound"
+        echo "VIP 250-254 all bound"
       register: vip_verify
       changed_when: false
       failed_when: vip_verify.rc != 0
+
+    # ---------------------- svc.internal 通配符证书 ----------------------
+    # 证书在控制机(本机)用 root-ca 签发(幂等), 再把 fullchain+privkey 合成
+    # HAProxy 需要的单个 PEM 下发到 LB。私钥通过 ansible 走 SSH, 不入 LB 仓库。
+    - name: Issue *.svc.internal wildcard cert (on control node, idempotent)
+      delegate_to: localhost
+      become: false
+      command: "{{ playbook_dir }}/../../../provisioning/pki/03-issue-svc-wildcard.sh"
+      register: svc_cert_issue
+      changed_when: "'签发通配符证书' in svc_cert_issue.stdout"
+
+    - name: Ensure HAProxy cert directory
+      file:
+        path: /etc/haproxy/certs
+        state: directory
+        mode: '0755'
+
+    - name: Read svc.internal key + fullchain (control node)
+      delegate_to: localhost
+      become: false
+      slurp:
+        src: "{{ item }}"
+      loop:
+        - "{{ playbook_dir }}/../../../provisioning/pki/issued/svc.internal/privkey.pem"
+        - "{{ playbook_dir }}/../../../provisioning/pki/issued/svc.internal/fullchain.pem"
+      register: svc_cert_parts
+      no_log: true
+
+    - name: Deploy assembled svc.internal PEM to LB (key + chain)
+      copy:
+        content: "{{ svc_cert_parts.results[0].content | b64decode }}\n{{ svc_cert_parts.results[1].content | b64decode }}"
+        dest: /etc/haproxy/certs/svc.internal.pem
+        owner: root
+        group: root
+        mode: '0600'
+      register: svc_cert_deploy
+      no_log: true
 
     # ---------------------- HAProxy ----------------------
     - name: Install HAProxy
@@ -103,11 +141,11 @@
         enabled: true
         state: started
 
-    - name: Reload HAProxy only if config changed
+    - name: Reload HAProxy only if config or cert changed
       systemd:
         name: haproxy
         state: reloaded
-      when: haproxy_cfg.changed and not haproxy_check.failed
+      when: (haproxy_cfg.changed or svc_cert_deploy.changed) and not haproxy_check.failed
 
     # ---------------------- 验证 ----------------------
     - name: Verify HAProxy is active
@@ -121,4 +159,5 @@
         msg:
           - "VIP: {{ vip_verify.stdout | trim }}"
           - "haproxy: {{ haproxy_active.stdout }}"
-          - "backend targets are k3s masters (10/20/30/40), expected down until k3s installed"
+          - "svc.internal L7 on .250: 80/443 -> vm-svc 192.168.5.9 (zot 5000 / gitea 3000)"
+          - "L4 backends are k3s masters (10/20/30/40), expected down until k3s installed"

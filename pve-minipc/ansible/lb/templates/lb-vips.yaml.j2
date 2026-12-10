@@ -1,11 +1,13 @@
 # 由 ansible/lb/install.yml 管理, 幂等
-# 251 由 cloud-init 开机前静态配置(SSH 入口); 此处一并声明 251-254,
+# 250 = *.svc.internal 的 L7 TLS 入口; 251-254 = 各环境 L4 透传入口
+# 251 由 cloud-init 开机前静态配置(SSH 入口); 此处一并声明 250-254,
 # netplan 多文件合并会对重复地址去重, 不影响 50-cloud-init.yaml 的网关/DNS
 network:
   version: 2
   ethernets:
     {{ primary_iface }}:
       addresses:
+        - 192.168.5.250/24
         - 192.168.5.251/24
         - 192.168.5.252/24
         - 192.168.5.253/24
