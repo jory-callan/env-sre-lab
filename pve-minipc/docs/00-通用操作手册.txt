@@ -9,7 +9,7 @@ pve-minipc 通用操作手册
 PVE 192.168.5.2 root/admin123 单节点 16vCPU 62GB
 vmbr0 192.168.5.0/24 网关 192.168.5.1 存储 local-lvm 337G
 模板 900 tpl-ubuntu-2404 / 901 tpl-ubuntu-2404-v2 (pve/ 测试目录制作 共享使用)
-zot mirror 192.168.5.103:20000 k3s 镜像走这里
+zot mirror https://zot.svc.internal k3s 镜像走这里
 未来 4 集群 master: shared=10 dev=20 staging=30 prod=40
 LB VMID 100 4IP 192.168.5.251-254 已建 (详见 docs/11)
 

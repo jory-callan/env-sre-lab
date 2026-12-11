@@ -147,9 +147,9 @@ gitops-infra/applications/<env>/cert-manager/manifests/
     排查:
       kubectl --kubeconfig ~/.kube/shared.yaml -n infra-argocd get application <app> \
         -o jsonpath='{range .status.conditions[*]}{.type}: {.message}{"\n"}{end}'
-    若为 ComparisonError 且含 "dial tcp 192.168.5.103:20000: no route to host":
+    若为 ComparisonError 且含 "dial tcp zot.svc.internal:443: no route to host":
       是内网 zot OCI 仓库没起，不是 GitOps 配置错。
-    处理: 启动 zot -> curl http://192.168.5.103:20000/v2/ 返回 200 ->
+    处理: 启动 zot -> curl https://zot.svc.internal/v2/ 返回 200 ->
           给应用打 argocd.argoproj.io/refresh=hard -> 恢复。
 
 5.2 改了中间 CA，但叶子仍显示旧链

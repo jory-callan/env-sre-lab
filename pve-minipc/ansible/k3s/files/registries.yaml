@@ -1,25 +1,26 @@
-# 由 ansible 管理 - 镜像走 zot mirror (192.168.5.103:20000)
+# 由 ansible 管理 - 镜像走 zot (https://zot.svc.internal)
 # zot 上游命名空间: /v2/<{docker,ghcr,gcr,k8s}>/<repo>
+# CA: provisioning/pki/root-ca.crt 由 install.yml 复制到 /etc/rancher/k3s/root-ca.crt
 mirrors:
   "docker.io":
     endpoint:
-      - "http://192.168.5.103:20000/v2/docker"
+      - "https://zot.svc.internal/v2/docker"
   "gcr.io":
     endpoint:
-      - "http://192.168.5.103:20000/v2/gcr"
+      - "https://zot.svc.internal/v2/gcr"
   "ghcr.io":
     endpoint:
-      - "http://192.168.5.103:20000/v2/ghcr"
+      - "https://zot.svc.internal/v2/ghcr"
   "quay.io":
     endpoint:
-      - "http://192.168.5.103:20000/v2/quay"
+      - "https://zot.svc.internal/v2/quay"
   "registry.k8s.io":
     endpoint:
-      - "http://192.168.5.103:20000/v2/k8s"
-  "192.168.5.103:20000":
+      - "https://zot.svc.internal/v2/k8s"
+  "zot.svc.internal":
     endpoint:
-      - "http://192.168.5.103:20000/v2/"
+      - "https://zot.svc.internal/v2/"
 configs:
-  "192.168.5.103:20000":
+  "zot.svc.internal":
     tls:
-      insecure_skip_verify: true
+      ca_file: /etc/rancher/k3s/root-ca.crt

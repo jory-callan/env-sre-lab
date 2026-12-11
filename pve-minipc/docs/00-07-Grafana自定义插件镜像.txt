@@ -11,16 +11,16 @@ Grafana 自定义插件镜像与 Dashboard/告警规则 GitOps 化
   2) extraInitContainers 用 busybox wget 从 GitHub release 下载 VM/VLogs 插件。
 改成: 插件预置进镜像, dashboard/规则固化为 Git 静态 manifest 由 ArgoCD 同步。
 
-二、两个镜像 (均推送到内网 zot: 192.168.5.103:20000)
+二、两个镜像 (均推送到内网 zot: zot.svc.internal)
 ------------------------------------------------------
 1) Grafana 主镜像 (插件已 COPY 进镜像层, 供参考):
-   192.168.5.103:20000/docker/grafana/grafana:13.2.3-plugins-v1
+   zot.svc.internal/docker/grafana/grafana:13.2.3-plugins-v1
    基于 zot 上的 docker/grafana/grafana:13.2.3-distroless
    注意: /var/lib/grafana 被 PVC 挂载覆盖, 镜像层里的插件实际不可见,
         所以主镜像是否含插件并不影响运行结果, 保留仅为完整。
 
 2) 插件载体镜像 (真正生效):
-   192.168.5.103:20000/docker/library/busybox:1.38-plugins-v1
+   zot.svc.internal/docker/library/busybox:1.38-plugins-v1
    基于 zot 上的 docker/library/busybox:1.38, 把 7 个插件放在 /plugins/。
    由 initContainer 在 Pod 启动时 cp 到 PVC 的 /var/lib/grafana/plugins。
 
@@ -40,14 +40,13 @@ Grafana 自定义插件镜像与 Dashboard/告警规则 GitOps 化
 四、构建方法 (在 x86 机器上, 本机是 ARM 不能用)
 ------------------------------------------------
   构建机: shared 节点 192.168.5.10 (x86_64, 4C16G), 已 apt install docker.io。
-  Docker 需配置 HTTP registry:
-    /etc/docker/daemon.json = {"insecure-registries":["192.168.5.103:20000"]}
-    然后 systemctl restart docker
+  Docker 需信任内网 root CA (zot 走 HTTPS, 无需 insecure-registries):
+    证书由 vm-lb 192.168.5.250 的 *.svc.internal 通配符证书提供
 
   节点无法访问 docker.io, 基础镜像从 zot 拉:
-    docker pull 192.168.5.103:20000/docker/library/alpine:3.20
-    docker pull 192.168.5.103:20000/docker/library/busybox:1.38
-    docker pull 192.168.5.103:20000/docker/grafana/grafana:13.2.3-distroless
+    docker pull zot.svc.internal/docker/library/alpine:3.20
+    docker pull zot.svc.internal/docker/library/busybox:1.38
+    docker pull zot.svc.internal/docker/grafana/grafana:13.2.3-distroless
 
   构建文件在节点 /root/grafana-build/:
     Dockerfile, Dockerfile.plugins, build.sh, build-plugins.sh, plugins/*.tar.gz|zip
@@ -68,7 +67,7 @@ Grafana 自定义插件镜像与 Dashboard/告警规则 GitOps 化
    只写 repository 会被加 docker.io/ 前缀导致 InvalidImageName。
    正确写法:
      image:
-       registry: 192.168.5.103:20000
+       registry: zot.svc.internal
        repository: docker/grafana/grafana
        tag: 13.2.3-plugins-v1
 5) /var/lib/grafana 是 PVC 挂载, 遮蔽镜像内 /var/lib/grafana/plugins。

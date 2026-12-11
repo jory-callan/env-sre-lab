@@ -13,7 +13,7 @@
 ## 前置条件（不满足会 fail，不会硬装）
 
 1. shared 已装 k3s，`kubectl` / `helm` 可执行
-2. `192.168.5.103` 的 Gitea（`:3000`）与 zot（`:20000`）可达
+2. `gitea.svc.internal` 与 `zot.svc.internal` 可达（vm-svc，HTTPS）
 3. `gitops-infra` 已 push 到 Gitea 的 `main` 分支
 4. Gitea 账号密码 / token —— 通过环境变量注入，**不写入仓库**
 
@@ -41,9 +41,9 @@ cd pve-minipc/ansible/gitops-infra
 
 `install.yml` 分 6 阶段：
 
-1. **前置检查**：kubectl、cluster、helm、Gitea:3000、zot:20000、Gitea 上 `values.yaml` 是否存在
+1. **前置检查**：kubectl、cluster、helm、gitea、zot、Gitea 上 `values.yaml` 是否存在
 2. **凭据校验**：读环境变量，缺失即 fail
-3. **namespace + Secret**：建 `infra-argocd`；创建 Gitea git repository Secret 和 zot OCI repository Secret（`insecureOCIForceHttp=true`，URL 精确到 argo-cd chart）
+3. **namespace + Secret**：建 `infra-argocd`；创建 Gitea git repository Secret 和 zot OCI repository Secret（HTTPS，URL 精确到 argo-cd chart）
 4. **初始 ArgoCD**：`helm upgrade --install` 直装 chart `10.11.1`，values 从 Gitea raw 拉取，`--atomic --wait`
 5. **应用 bootstrap**：`platform-project.yaml` → `argocd/app.yaml`（转自管理）→ `root-app.yaml`（生成 4 个 ApplicationSet）
 6. **验证**：输出 pods / applicationsets / applications

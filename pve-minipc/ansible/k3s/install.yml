@@ -24,6 +24,13 @@
         - /etc/rancher/k3s
         - /var/lib/rancher/k3s/agent/etc/containerd/config-v3.toml.d
 
+    - name: Copy internal root CA for zot TLS
+      copy:
+        src: ../../../provisioning/pki/root-ca.crt
+        dest: /etc/rancher/k3s/root-ca.crt
+        mode: '0644'
+      notify: restart k3s
+
     - name: Deploy registries.yaml (zot mirror)
       copy:
         src: files/registries.yaml
@@ -146,6 +153,13 @@
       loop:
         - /etc/rancher/k3s
         - /var/lib/rancher/k3s/agent/etc/containerd/config-v3.toml.d
+
+    - name: Copy internal root CA for zot TLS
+      copy:
+        src: ../../../provisioning/pki/root-ca.crt
+        dest: /etc/rancher/k3s/root-ca.crt
+        mode: '0644'
+      notify: restart k3s-agent
 
     - name: Deploy registries.yaml (zot mirror)
       copy:

@@ -7,7 +7,7 @@
 #
 # 前置 (不满足会 fail, 不会硬装):
 #   1. shared 已安装 k3s 且 kubectl 可执行 (KUBECONFIG 见 vars)
-#   2. 192.168.5.103 的 Gitea(:3000) 与 zot(:20000) 可达
+#   2. gitea.svc.internal 与 zot.svc.internal 可达 (vm-svc, HTTPS)
 #   3. gitops-infra 已 push 到 Gitea 的 main 分支
 #   4. Gitea 账号/密码或 token 通过环境变量注入 (不落盘)
 #
@@ -23,12 +23,13 @@
     argo_ns: infra-argocd
 
     # 基础设施地址
-    gitea_host: 192.168.5.103
-    gitea_port: 3000
-    zot_port: 20000
-    gitea_repo_url: "http://{{ gitea_host }}:{{ gitea_port }}/pve-minipc/gitops-infra.git"
-    gitea_raw: "http://{{ gitea_host }}:{{ gitea_port }}/pve-minipc/gitops-infra/raw/main"
-    oci_chart: "oci://{{ gitea_host }}:{{ zot_port }}/charts/argo-cd"
+    gitea_host: gitea.svc.internal
+    gitea_port: 443
+    zot_host: zot.svc.internal
+    zot_port: 443
+    gitea_repo_url: "https://{{ gitea_host }}/pve-minipc/gitops-infra.git"
+    gitea_raw: "https://{{ gitea_host }}/pve-minipc/gitops-infra/raw/main"
+    oci_chart: "oci://{{ zot_host }}/charts/argo-cd"
 
     # 版本 (与 gitops-infra/README.md 版本基线一致)
     argo_chart_version: "10.11.1"
@@ -58,16 +59,16 @@
       changed_when: false
       failed_when: helm_probe.rc != 0
 
-    - name: Check Gitea (:3000) reachable
+    - name: Check Gitea (HTTPS) reachable
       wait_for:
         host: "{{ gitea_host }}"
         port: "{{ gitea_port }}"
         timeout: 10
         state: started
 
-    - name: Check zot OCI registry (:20000) reachable
+    - name: Check zot OCI registry (HTTPS) reachable
       wait_for:
-        host: "{{ gitea_host }}"
+        host: "{{ zot_host }}"
         port: "{{ zot_port }}"
         timeout: 10
         state: started
@@ -133,8 +134,7 @@
       changed_when: "'created' in git_secret.stdout or 'configured' in git_secret.stdout"
 
     - name: Create zot OCI registry Secret (helm)
-      # README 已知约束: 纯 HTTP registry 的 insecureOCIForceHttp 只对精确 chart URL 生效
-      # 因此 url 必须写到 argo-cd 这个 chart 全路径
+      # zot 走 HTTPS, repo-server 通过 internal-root-ca ConfigMap 信任内网 CA
       shell: |
         kubectl -n {{ argo_ns }} apply -f - <<'EOF'
         apiVersion: v1
@@ -147,7 +147,6 @@
         stringData:
           type: helm
           url: "{{ oci_chart }}"
-          insecureOCIForceHttp: "true"
         EOF
       register: oci_secret
       changed_when: "'created' in oci_secret.stdout or 'configured' in oci_secret.stdout"
@@ -155,6 +154,23 @@
     # -------------------------------------------------------------------------
     # 阶段 4: 初始 ArgoCD 安装 (helm CLI 直装, 解决鸡生蛋)
     # -------------------------------------------------------------------------
+    - name: Install internal root CA into shared trust store
+      copy:
+        src: ../../../provisioning/pki/root-ca.crt
+        dest: /usr/local/share/ca-certificates/pve-minipc-root-ca.crt
+        mode: '0644'
+      register: ca_copy
+
+    - name: Update CA trust store
+      command: update-ca-certificates
+      when: ca_copy.changed
+
+    - name: Apply internal root CA ConfigMap for repo-server
+      command: >-
+        kubectl apply -f {{ gitea_raw }}/bootstrap/argocd/manifests/00-internal-root-ca.yaml
+      register: ca_cm
+      changed_when: "'created' in ca_cm.stdout or 'configured' in ca_cm.stdout"
+
     - name: Install ArgoCD via helm (values.yaml from Gitea raw)
       # 不自管理阶段: 直接用 helm CLI 装 chart, values 从 Gitea 拉取, 保证与仓库一致
       # --atomic 失败回滚, --wait 等所有 Pod Ready

@@ -46,12 +46,12 @@ cmd_preflight() {
     echo "--- kubectl ---"; kubectl version --client=true 2>&1 | head -4
     echo "--- cluster ---"; kubectl cluster-info 2>&1 | head -3
     echo "--- helm ---"; helm version --short 2>&1 || echo NO_HELM
-    echo "--- gitea:3000 ---"; (echo > /dev/tcp/192.168.5.103/3000) 2>/dev/null && echo OPEN || echo CLOSED
-    echo "--- zot:20000 ---"; (echo > /dev/tcp/192.168.5.103/20000) 2>/dev/null && echo OPEN || echo CLOSED
+    echo "--- gitea ---"; (echo > /dev/tcp/gitea.svc.internal/443) 2>/dev/null && echo OPEN || echo CLOSED
+    echo "--- zot ---"; (echo > /dev/tcp/zot.svc.internal/443) 2>/dev/null && echo OPEN || echo CLOSED
   '
   echo "--- 仓库文件 (需本机 curl) ---"
   curl -sS -o /dev/null -w "values.yaml HTTP %{http_code}\n" \
-    http://192.168.5.103:3000/pve-minipc/gitops-infra/raw/main/bootstrap/argocd/values.yaml || true
+    https://gitea.svc.internal/pve-minipc/gitops-infra/raw/main/bootstrap/argocd/values.yaml || true
 }
 
 cmd_install() {

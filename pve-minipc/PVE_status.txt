@@ -1,35 +1,48 @@
-pve-minipc 环境 状态记录
-最后更新 2026-12-01
+pve-minipc 环境状态
+更新: 2026-12-11
 
-环境事实
-  PVE 192.168.5.2 root/admin123 单节点 16vCPU 62GB
-  vmbr0 192.168.5.0/24 网关 192.168.5.1
-  存储 local-lvm 337G (已用约 10%)
-  模板 902 tpl-ubuntu-2404 已用 first.sh 重建 (2026-12-02 克隆验证 + 密码 SSH 通过)
-  模板 900/901/903/904/905 已销毁; terraform k3s_template_id=902 与现状一致
-  SSH 密码登录修复: 00-template.conf + 删除 60-cloudimg-settings.conf + ssh_pwauth true
-  模板制作: first.sh 首次 + update.sh 派生 + baseline.sh(baseline/cleanup) 唯一改动入口
-  zot mirror 192.168.5.103:20000 存活 k3s 镜像走这里
+宿主
+PVE 192.168.5.2, root/admin123, 单节点 16vCPU/62GB
+网络: vmbr0 192.168.5.0/24, 网关 192.168.5.1
+存储: local-lvm 337G, 已用约10%
+模板: 902 tpl-ubuntu-2404 (2026-12-02 重建验证通过); 900/901/903/904/905 已销毁
+模板要点: SSH 密码登录修复 (00-template.conf + 删 60-cloudimg-settings.conf + ssh_pwauth true)
+模板流程: first.sh 首次 + update.sh 派生 + baseline.sh(baseline/cleanup) 唯一改动入口
+镜像: zot zot.svc.internal, k3s 镜像走这里
 
-网络与 DNS (路由器已配)
-  *.shared.internal  -> 192.168.5.251
-  *.dev.internal     -> 192.168.5.252
-  *.staging.internal -> 192.168.5.253
-  *.prod.internal    -> 192.168.5.254
+OpenWrt 路由器: root/password
+*.router.internal  -> 192.168.5.1
+*.svc.internal     -> 192.168.5.250
+*.shared.internal  -> 192.168.5.251
+*.dev.internal     -> 192.168.5.252
+*.staging.internal -> 192.168.5.253
+*.prod.internal    -> 192.168.5.254
 
-4 集群现状 （为了节省资源 dev,staging 暂时不开启）
-  shared  VMID110 master 192.168.5.10 4C16G60G 单节点k3s Ready
-  dev     VMID120 master 192.168.5.20 2C8G60G  单节点k3s Ready
-  staging VMID130 master 192.168.5.30 2C8G60G  单节点k3s Ready
-  prod    VMID140 master 192.168.5.40 2C8G60G  单节点k3s Ready
-  统一 k3s v1.36.5+k3s1 内嵌etcd flannel 无traefik/servicelb 单节点不开taint
+集群 (dev/staging 为省资源暂不开启)
+shared  110  192.168.5.10  4C16G60G  单节点 k3s Ready
+dev     120  192.168.5.20  2C8G60G   单节点 k3s Ready
+staging 130  192.168.5.30  2C8G60G   单节点 k3s Ready
+prod    140  192.168.5.40  2C8G60G   单节点 k3s Ready
+统一: k3s v1.36.5+k3s1, 内嵌 etcd + flannel, 无 traefik/servicelb, 单节点不开 taint
 
-连接速查
-  PVE        sshpass -p admin123 ssh root@192.168.5.2
-  LB VM      sshpass -p root ssh root@192.168.5.251 (4IP 251-254)
-  集群节点   sshpass -p root ssh root@192.168.5.10 / .20 / .30 / .40
-  LB 配置源  lb/haproxy.cfg (改后 scp 到 251:/etc/haproxy/ && haproxy -c -f && systemctl reload)
-  LB stats   ssh 251 后 curl http://127.0.0.1:8404/stats
-  k3s 安装   cd ansible/k3s && ./run.sh all all   (单环境: ./run.sh dev install)
-  kubeconfig KUBECONFIG=~/.kube/<env>.yaml kubectl get nodes  (shared/dev/staging/prod)
-  Terraform  cd terraform && TF_CLI_CONFIG_FILE=.terraformrc terraform <plan|apply> -parallelism=1
+服务器专题
+vm-lb (VMID100, 1C1G)
+IP: 192.168.5.250 + VIP 251-254
+.250: *.svc.internal 的 TLS 入口 (*.svc.internal 证书见 provisioning/pki/03-issue-svc-wildcard.sh)
+.251-254: HAProxy L4 透传 + PROXY Protocol v2, 每 VIP 对应一环境, 后端 <env>-master:30080/30443
+stats: 127.0.0.1:8404
+配置: ansible/lb/files/haproxy.cfg, 部署 ansible/lb/install.yml, VIP 由 netplan 60-lb-vips.yaml 绑定
+
+vm-svc (VMID150, 2C4G/100G, 192.168.5.9)
+Docker + Compose, svc.internal 域名的实际服务都在这台
+服务: gitea (3000/2222, https://gitea.svc.internal), zot (5000, https://zot.svc.internal), gitea-runner
+数据: /data/gitea, /data/zot; compose 源: docker-compose/
+192.168.5.103 上的 Gitea/zot 已停用, 全部由 vm-svc 接管
+k3s 镜像与 GitOps chart 统一走 zot.svc.internal
+
+服务账号密码
+PVE Web/SSH: root / admin123 (https://192.168.5.2:8006)
+VM SSH (lb/svc/k3s): root / root
+Gitea: admin / admin123 (首次由 gitea-bootstrap.sh 写入 gitea/.env; SSH 端口 2222)
+zot: admin/admin, 匿名可读写
+ArgoCD: admin / admin123

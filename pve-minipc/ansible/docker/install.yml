@@ -21,7 +21,7 @@
 # └── registry.k8s.io
 #     └── hosts.toml
 # cat /etc/docker/certs.d/docker.io/hosts.toml
-# server = "http://192.168.5.103:20000/v2/docker"
+# server = "https://zot.svc.internal/v2/docker"
 # override_path = true
 # capabilities = ["pull", "resolve"]
 # =============================================================================
@@ -64,6 +64,17 @@
         path: /etc/apt/keyrings
         state: directory
         mode: '0755'
+
+    - name: Install internal root CA for zot HTTPS
+      copy:
+        src: ../../../provisioning/pki/root-ca.crt
+        dest: /usr/local/share/ca-certificates/pve-minipc-root-ca.crt
+        mode: '0644'
+      register: ca_copy
+
+    - name: Update CA trust store
+      command: update-ca-certificates
+      when: ca_copy.changed
 
     # 阿里云镜像替代 download.docker.com；已存在则跳过
     - name: Add Docker CE GPG key (Aliyun mirror)
@@ -141,14 +152,14 @@
         dest: "/etc/docker/certs.d/{{ item.host }}/hosts.toml"
         mode: '0644'
         content: |
-          server = "http://{{ zot }}{{ item.path }}"
+          server = "https://{{ zot }}{{ item.path }}"
           override_path = true
           capabilities = ["pull", "resolve"]
       loop: "{{ mirrors }}"
       when: docker_mode == 'mirror'
 
     # 只写必要的非默认项；其余交给 Docker 默认值。
-    # insecure-registries 只填 host:port，不带 http://；zot 目前是 HTTP。
+    # zot 走 HTTPS, 由上面的 root CA 提供信任, 无需 insecure-registries。
     - name: Write daemon.json
       template:
         src: templates/daemon.json.j2

@@ -5,8 +5,8 @@
 ================================================================
 0. 环境事实 (已验证, 直接采信, 不必再探活)
 ================================================================
-  shared 节点   192.168.5.10, amd64, 4C16G, 已装 docker(含 insecure-registries 配置)
-  镜像仓库 zot  192.168.5.103:20000 (纯 HTTP), 根路径可直接 push
+  shared 节点   192.168.5.10, amd64, 4C16G, 已装 docker(需信任内网 root CA)
+  镜像仓库 zot  https://zot.svc.internal (HTTPS), 根路径可直接 push
   测试镜像前缀  统一 myimage/ (本机自构建镜像的区分约定)
   基础镜像      节点无法访问 docker.io, 一律从 zot 拉 docker/<ns>/<repo>:<tag>
                 拉下后 docker tag 成 Dockerfile 里的短名再 build
@@ -15,7 +15,7 @@
                 不要浪费时间排查, 直接走 [节点]
   节点工具      kubectl 已装(用 /etc/rancher/k3s/k3s.yaml); helm 若无则一次性安装
   入口          infra-gateway/shared (Gateway API), 通配证书 *.shared.internal
-  GitOps        gitea http://192.168.5.103:3000 + argo-cd, 业务 app 走 applicationset
+  GitOps        gitea https://gitea.svc.internal + argo-cd, 业务 app 走 applicationset
                 测试阶段先 helm 直接部署, 验收通过后再 GitOps 化
 
   占位符 (阅读时替换):
@@ -27,13 +27,13 @@
 1. 预检 (只读, 2 分钟)
 ================================================================
 [节点] 验证 zot 可写 + 基础镜像可拉:
-  docker pull 192.168.5.103:20000/docker/library/busybox:1.38
-  docker tag  192.168.5.103:20000/docker/library/busybox:1.38 \
-               192.168.5.103:20000/myimage/probe:test
-  docker push 192.168.5.103:20000/myimage/probe:test
+  docker pull zot.svc.internal/docker/library/busybox:1.38
+  docker tag  zot.svc.internal/docker/library/busybox:1.38 \
+               zot.svc.internal/myimage/probe:test
+  docker push zot.svc.internal/myimage/probe:test
   # 成功 = 根路径可写; 失败则改用 docker/myimage/ 前缀并回填 <IMG>
-  docker pull 192.168.5.103:20000/docker/<ns>/<repo>:<tag>   # 基础镜像
-  docker tag  192.168.5.103:20000/docker/<ns>/<repo>:<tag> <短名>
+  docker pull zot.svc.internal/docker/<ns>/<repo>:<tag>   # 基础镜像
+  docker tag  zot.svc.internal/docker/<ns>/<repo>:<tag> <短名>
 [节点] 确认目标命名空间不存在或可隔离:
   kubectl get ns <NS>   # 测试优先新建独立 NS, 不动现有实例
 
@@ -46,18 +46,18 @@
         <本机源码目录>/ root@192.168.5.10:/root/<app>-build/src/
 [节点] 构建 (用短名基础镜像, 产物 tag 到 zot myimage/):
   cd /root/<app>-build/src
-  docker build -t 192.168.5.103:20000/myimage/<app>:<tag> .
+  docker build -t zot.svc.internal/myimage/<app>:<tag> .
   坑: 老 docker 无 --progress 参数, 直接 docker build 即可
 
 ================================================================
 3. 推送 + 校验 (不靠控制器报错才发现缺件)
 ================================================================
 [节点]
-  docker push 192.168.5.103:20000/myimage/<app>:<tag>
+  docker push zot.svc.internal/myimage/<app>:<tag>
   # 校验 tag 真实存在 (返回 200):
   curl -s -o /dev/null -w "%{http_code}\n" \
     -H "Accept: application/vnd.docker.distribution.manifest.v2+json" \
-    http://192.168.5.103:20000/v2/myimage/<app>/manifests/<tag>
+    https://zot.svc.internal/v2/myimage/<app>/manifests/<tag>
 
 ================================================================
 4. 部署 (generic-app chart, 隔离命名空间)
@@ -66,7 +66,7 @@ chart: helm-charts/charts/generic-app (0.2.0), 本地 /Users/czw/mygithub/public
 values 关键点 (通用骨架, 按应用裁剪):
   fullnameOverride: <app>-test        # 固定资源名, 避免与生产同名冲突
   podTemplate.spec.containers[0]:
-    image: 192.168.5.103:20000/myimage/<app>:<tag>
+    image: zot.svc.internal/myimage/<app>:<tag>
     imagePullPolicy: IfNotPresent
     ports: [{name: http, containerPort: <PORT>}]
     env: 应用所需环境变量(如 CONFIG_PATH/WORKERS)
