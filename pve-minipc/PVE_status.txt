@@ -46,3 +46,13 @@ VM SSH (lb/svc/k3s): root / root
 Gitea: admin / admin123 (首次由 gitea-bootstrap.sh 写入 gitea/.env; SSH 端口 2222)
 zot: admin/admin, 匿名可读写
 ArgoCD: admin / admin123
+
+操作约束 (仓库是唯一事实源, 修改必须落代码)
+禁止直接 ssh 进服务器改配置; 禁止手工 kubectl apply/helm/docker 绕过 GitOps 长期生效
+PVE 虚拟机增删改 -> terraform/ (先 plan 再 apply, -parallelism=1)
+宿主机/OS/k3s/LB/Docker 变更 -> ansible/ 对应 playbook
+集群组件与平台 -> gitops-infra/ (push 后 ArgoCD 同步)
+业务应用 -> gitops-apps/
+PVE 模板变更 -> pve-template/ (只改 first.sh/update.sh/baseline.sh, 然后重建模板)
+应急手工操作必须当天回写到对应代码, 否则视为未修复
+每次变更同一提交内更新 docs/ 与 PVE_status.txt

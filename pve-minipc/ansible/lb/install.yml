@@ -78,35 +78,17 @@
       failed_when: vip_verify.rc != 0
 
     # ---------------------- svc.internal 通配符证书 ----------------------
-    # 证书在控制机(本机)用 root-ca 签发(幂等), 再把 fullchain+privkey 合成
-    # HAProxy 需要的单个 PEM 下发到 LB。私钥通过 ansible 走 SSH, 不入 LB 仓库。
-    - name: Issue *.svc.internal wildcard cert (on control node, idempotent)
-      delegate_to: localhost
-      become: false
-      command: "{{ playbook_dir }}/../../../provisioning/pki/03-issue-svc-wildcard.sh"
-      register: svc_cert_issue
-      changed_when: "'签发通配符证书' in svc_cert_issue.stdout"
-
+    # PEM (privkey + fullchain) 由 provisioning/pki/03-issue-svc-wildcard.sh
+    # 一次性签发后作为静态文件放在 files/ 下, 这里只负责下发, lb 不参与签发。
     - name: Ensure HAProxy cert directory
       file:
         path: /etc/haproxy/certs
         state: directory
         mode: '0755'
 
-    - name: Read svc.internal key + fullchain (control node)
-      delegate_to: localhost
-      become: false
-      slurp:
-        src: "{{ item }}"
-      loop:
-        - "{{ playbook_dir }}/../../../provisioning/pki/issued/svc.internal/privkey.pem"
-        - "{{ playbook_dir }}/../../../provisioning/pki/issued/svc.internal/fullchain.pem"
-      register: svc_cert_parts
-      no_log: true
-
-    - name: Deploy assembled svc.internal PEM to LB (key + chain)
+    - name: Deploy svc.internal PEM to LB
       copy:
-        content: "{{ svc_cert_parts.results[0].content | b64decode }}\n{{ svc_cert_parts.results[1].content | b64decode }}"
+        src: files/svc.internal.pem
         dest: /etc/haproxy/certs/svc.internal.pem
         owner: root
         group: root
