@@ -38,7 +38,6 @@ Docker + Compose, svc.internal 域名的实际服务都在这台
 服务: gitea (3000/2222, https://gitea.svc.internal), zot (5000, https://zot.svc.internal), gitea-runner
 数据: /data/gitea, /data/zot; compose 源: docker-compose/
 192.168.5.103 上的 Gitea/zot 已停用, 全部由 vm-svc 接管
-k3s 镜像与 GitOps chart 统一走 zot.svc.internal
 
 服务账号密码
 PVE Web/SSH: root / admin123 (https://192.168.5.2:8006)
@@ -48,11 +47,10 @@ zot: admin/admin, 匿名可读写，已经配置了 docker ghcr gcr mcr k8s 的�
 ArgoCD: admin / admin123
 
 操作约束 (仓库是唯一事实源, 修改必须落代码)
-禁止直接 ssh 进服务器改配置; 禁止手工 kubectl apply/helm/docker 绕过 GitOps 长期生效
+禁止直接 ssh 进服务器改配置;
+禁止手工 kubectl apply/helm/docker 绕过 GitOps 长期生效
 PVE 虚拟机增删改 -> terraform/ (先 plan 再 apply, -parallelism=1)
 宿主机/OS/k3s/LB/Docker 变更 -> ansible/ 对应 playbook
-集群组件与平台 -> gitops-infra/ (push 后 ArgoCD 同步)
-业务应用 -> gitops-apps/
 PVE 模板变更 -> pve-template/ (只改 first.sh/update.sh/baseline.sh, 然后重建模板)
 应急手工操作必须当天回写到对应代码, 否则视为未修复
 docs/踩坑笔记.txt 只记环境无关的正确动作 (现象→动作→why), 发现新坑才更新, 不记状态与架构; 状态只更新本文件
