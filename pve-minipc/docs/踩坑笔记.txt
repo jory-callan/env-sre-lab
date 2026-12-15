@@ -1,0 +1,57 @@
+pve-minipc 踩坑笔记
+============================================================
+原则: 只记"环境无关的正确动作"。不记当前状态 (见 PVE_status.txt),
+不记架构拓扑 (看代码), 不记一次性施工过程与结果。
+格式: 现象 → 正确动作 (why)。跨机器、跨重建都成立, 不随环境过期。
+
+【PVE / Terraform / 模板】
+- cloud image 起不来 (CPU 0% / 无网络 / 无 QGA / 串口无输出) → qm set --scsihw virtio-scsi-single (默认 lsi 驱动不在精简 initramfs 里)
+- qm importdisk 后 qm set --scsi0 的 size 不生效 → 必须 qm resize <id> scsi0 +<size>
+- cloud image 默认禁密码登录 → 删 60-cloudimg-settings.conf, 管理 drop-in 用 00- 前缀, cloud-init 加 ssh_pwauth: true (sshd 同名参数先生效, Include 按文件名升序, 写 99- 会被 60- 覆盖)
+- 克隆首启 apt 极慢且源被改回官方 → cloud-init 加 apt_preserve_sources_list: true (cc_apt_configure 是 PER_INSTANCE, clean --seed 后每个克隆算新实例); ciupgrade=0 只关升级不管源, 两件事分开做
+- 克隆首启跑 dist-upgrade 占 apt 锁 → 模板禁 package_upgrade + 卸 unattended-upgrades; 跑基线前 cloud-init status --wait
+- 克隆出来身份相同 (machine-id / host key / 网络冲突) → 转模板前 cloud-init clean --logs --seed, 清 machine-id, 删 ssh_host_* 与 netplan; cleanup 绝不能在活节点执行
+- cloud-init clean --seed 后 host key 变 → 客户端 known_hosts 要清
+- local 存储没启用 snippets → cicustom 不可用
+- 模板派生用 linked clone → 模板删除后 VM 失联; 必须 full clone
+- terraform apply 并发 → PVE 存储锁全局互斥, 抢锁超时还会留孤儿 VM; 一律 -parallelism=1, 残留锁先 qm unlock 再 destroy
+- bpg/proxmox provider: 参数名 insecure (不是 tls_insecure); endpoint 不带 /api2/json; 克隆用 proxmox_virtual_environment_vm + clone 块 (proxmox_cloned_vm 的 cloud-init 不可覆盖); main.tf 只覆盖 agent/cpu/memory/initialization/network, disk/scsihw/os 从模板继承, 显式写报 duplicate
+- 生成 PVE API token 用 pveum user token add (不是 pveum token add); --privsep 0 让 token 继承 user 全权限, privsep=1 是交集, 只给 token 加角色则永远拿不到
+- clone.vm_id 是 ForceNew, 换模板 ID 触发 VM 全量重建 → 不给现有集群直接 apply 新模板 ID; 滚动替换走 建新→Ready→drain 旧→删旧 node→terraform 删旧, 不用 create_before_destroy (静态 IP 下新旧抢同一 IP)
+- drain 前不查 Bound PV → local-path PV 有节点亲和, drain 不迁数据会丢; 命中先迁数据
+- qmrestore 等长任务用 | head 截断 → head 退出会断 SSH, 任务中断留残缺 VM + lock:create; 改成重定向到文件再 tail; 中断后先 qm unlock 才能 destroy, 残留 unused 卷用 qm disk unlink + 删配置行
+- 串口传多行命令用 printf "\n" → 转义被吃、丢行; 用 echo 逐行或 heredoc
+- 备份 .vma.zst 放 ISO 目录 → 会出现在 Web ISO 下拉列表, 别选错
+
+【ArgoCD / GitOps】
+- OCI Helm Application 报 cannot get digest ... not found → repoURL 写到 chart 全路径并配 path: ., 不要 "目录 + chart 字段"
+- 靠 sync-wave 做跨 Application 排序 → 无效, wave 只在单个 Application 内生效, 跨应用靠引导顺序
+- 依赖 CRD 没装导致 CrashLoop / 依赖就绪后仍长期 CrashLoopBackOff → 先装 CRD; 确认依赖后删 Pod 立即重试 (指数退避)
+- ContainerCreating 误判成故障 → 看 events: Pulling 正常、Failed 才是真故障; 冷缓存首次拉镜像本就是分钟级
+- Application 只看 sync 状态误判 → 同看 sync/health/conditions/operationState; Hook 期间 OutOfSync/Missing 正常; UI 历史 Sync Error 不代表当前异常
+- ResourceQuota + 强制 resources 的命名空间, chart hook Job 没 resources → FailedCreate、sync 卡 hook; values 显式配 hook.resources (如 startupapicheck.resources)
+- 子 Application 没更新 → 先看 root 的 sync.revision 是否等于本地 HEAD; Unknown/OutOfSync 可能只是还没比较 (轮询分钟级), 立即验证给 Application 打 refresh=hard 注解
+- 控制面自身的 Application 开 prune → 误删控制面; prune: false, 只 selfHeal
+- 以为删了 ApplicationSet 就全清 → preserveResourcesOnDeletion=true 下 Application CR 不跟着删, 要手动 delete; 集群注册 Secret 不在 git, 也要手动删
+- 集群注册晚于 ApplicationSet 生效 → Application 短暂报 cluster not found; 先注册集群
+- git 删了 ApplicationSet 又 "复活" → ArgoCD 旧 git 缓存; hard refresh root, 等 revision 更新后再删
+- 带真实 token/CA 的 yaml 落盘或入 git → 泄露; 用占位符模板 + sed 管道直接 apply, 不写临时文件
+- argocd CLI 受网络/port-forward/协议影响卡住 → 直接用 kubectl 写 repository/cluster Secret, 结果确定可复现
+- Secret 类型混用 → repository=单仓库、repo-creds=前缀模板、cluster=目标集群, 用途不同
+
+【镜像 / Chart / Kubernetes】
+- 节点访问不到公网 registry → 基础镜像从内网 registry 拉, 再 docker tag 成 Dockerfile 里的短名
+- 在 ARM 机器构建要在 x86 跑的镜像 → 架构不匹配; 到目标架构的机器上构建
+- Helm 镜像只写 repository → 被补 docker.io/ 前缀、InvalidImageName; 用 image.registry + repository + tag 三段式
+- 插件/文件 COPY 进镜像但被 PVC 挂载遮蔽 → 用 initContainer 从载体镜像 cp 进 PVC
+- 精简插件包删了 *.map / 其他架构二进制 → MANIFEST.txt 签名校验判 modified、Grafana 拒加载; 保留全部文件、只删 MANIFEST.txt 变未签名, 再 allow_loading_unsigned_plugins 放行
+- 覆盖同名 tag 重推后 Pod 还是旧镜像 → containerd 缓存旧 digest (IfNotPresent 不重拉); ctr -n k8s.io images remove 后删 Pod, 核对 imageID
+- Secret/ConfigMap 用 subPath 挂载 → 热加载失效; 用目录挂载
+- 改完 Secret 立即断言热加载 → kubelet 同步有 ~60s 延迟, 等 60-75s 再断言
+- 多端口应用监控抓不到 → 容器 ports + service.ports 都加 metrics 端口, 并显式 monitor.enabled:true / port:metrics (默认关)
+- 取 Pod IP 命中 Terminating 旧 Pod → 加 --field-selector=status.phase=Running
+- chart 的 monitor/ingress 开关默认关 → 需要时显式 enabled:true
+
+【通用排障】
+- zsh 下 kubectl -o 的值含方括号 (conditions[0]) 报 no matches found → 被当 glob; 整个值加单引号
+- ArgoCD Application 全 Unknown 且 ComparisonError 含 no route to host → 内网 OCI 仓库没起, 不是 GitOps 配置错; 先恢复仓库再 refresh=hard

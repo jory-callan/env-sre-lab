@@ -5,7 +5,7 @@ pve-minipc 环境状态
 PVE 192.168.5.2, root/admin123, 单节点 16vCPU/62GB
 网络: vmbr0 192.168.5.0/24, 网关 192.168.5.1
 存储: local-lvm 337G, 已用约10%
-模板: 902 tpl-ubuntu-2404 (2026-12-02 重建验证通过); 900/901/903/904/905 已销毁
+模板: 901 tpl-ubuntu-2404
 模板要点: SSH 密码登录修复 (00-template.conf + 删 60-cloudimg-settings.conf + ssh_pwauth true)
 模板流程: first.sh 首次 + update.sh 派生 + baseline.sh(baseline/cleanup) 唯一改动入口
 镜像: zot zot.svc.internal, k3s 镜像走这里
@@ -23,7 +23,7 @@ shared  110  192.168.5.10  4C16G60G  单节点 k3s Ready
 dev     120  192.168.5.20  2C8G60G   单节点 k3s Ready
 staging 130  192.168.5.30  2C8G60G   单节点 k3s Ready
 prod    140  192.168.5.40  2C8G60G   单节点 k3s Ready
-统一: k3s v1.36.5+k3s1, 内嵌 etcd + flannel, 无 traefik/servicelb, 单节点不开 taint
+统一: k3s v1.36.5+k3s1, 内嵌 etcd + flannel, 无 traefik/servicelb, 单节点不开 taint, 镜像代理走 zot
 
 服务器专题
 vm-lb (VMID100, 1C1G)
@@ -44,7 +44,7 @@ k3s 镜像与 GitOps chart 统一走 zot.svc.internal
 PVE Web/SSH: root / admin123 (https://192.168.5.2:8006)
 VM SSH (lb/svc/k3s): root / root
 Gitea: admin / admin123 (首次由 gitea-bootstrap.sh 写入 gitea/.env; SSH 端口 2222)
-zot: admin/admin, 匿名可读写
+zot: admin/admin, 匿名可读写，已经配置了 docker ghcr gcr mcr k8s 的镜像源
 ArgoCD: admin / admin123
 
 操作约束 (仓库是唯一事实源, 修改必须落代码)
@@ -55,4 +55,4 @@ PVE 虚拟机增删改 -> terraform/ (先 plan 再 apply, -parallelism=1)
 业务应用 -> gitops-apps/
 PVE 模板变更 -> pve-template/ (只改 first.sh/update.sh/baseline.sh, 然后重建模板)
 应急手工操作必须当天回写到对应代码, 否则视为未修复
-每次变更同一提交内更新 docs/ 与 PVE_status.txt
+docs/踩坑笔记.txt 只记环境无关的正确动作 (现象→动作→why), 发现新坑才更新, 不记状态与架构; 状态只更新本文件
