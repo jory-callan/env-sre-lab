@@ -43,7 +43,7 @@ Cilium 官方只用固定区间的 k8s 版本跑 e2e，超出区间的组合属�
   ```
   由 [install-k3s.sh](../../../provisioning/scripts/linux/k3s-single/install-k3s.sh) 写入。
 - [x] helm / kubectl 可用
-- [x] 节点能访问 zot（`192.168.5.103:20000`，quay.io 已在该 registry 配置 mirror）
+- [x] 节点能访问 zot（`192.168.5.9:5000`，quay.io 已在该 registry 配置 mirror）
 
 ## 部署
 

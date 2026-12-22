@@ -4,23 +4,24 @@
 mirrors:
   "docker.io":
     endpoint:
-      - "https://zot.svc.internal/v2/docker"
+      - "http://zot.svc.internal/v2/docker"
   "gcr.io":
     endpoint:
-      - "https://zot.svc.internal/v2/gcr"
+      - "http://zot.svc.internal/v2/gcr"
   "ghcr.io":
     endpoint:
-      - "https://zot.svc.internal/v2/ghcr"
+      - "http://zot.svc.internal/v2/ghcr"
   "quay.io":
     endpoint:
-      - "https://zot.svc.internal/v2/quay"
+      - "http://zot.svc.internal/v2/quay"
   "registry.k8s.io":
     endpoint:
-      - "https://zot.svc.internal/v2/k8s"
+      - "http://zot.svc.internal/v2/k8s"
   "zot.svc.internal":
     endpoint:
-      - "https://zot.svc.internal/v2/"
+      - "http://zot.svc.internal/v2/"
 configs:
   "zot.svc.internal":
     tls:
-      ca_file: /etc/rancher/k3s/root-ca.crt
+      # ca_file: /etc/rancher/k3s/root-ca.crt
+      insecure_skip_verify: true

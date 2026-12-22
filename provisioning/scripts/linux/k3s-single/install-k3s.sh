@@ -365,24 +365,24 @@ setup_k3s_registry() {
 mirrors:
   "docker.io":
     endpoint:
-      - "http://192.168.5.103:20000/v2/docker"
+      - "http://zot.svc.internal/v2/docker"
   "gcr.io":
     endpoint:
-      - "http://192.168.5.103:20000/v2/gcr"
+      - "http://zot.svc.internal/v2/gcr"
   "ghcr.io":
     endpoint:
-      - "http://192.168.5.103:20000/v2/ghcr"
+      - "http://zot.svc.internal/v2/ghcr"
   "quay.io":
     endpoint:
-      - "http://192.168.5.103:20000/v2/quay"
+      - "http://zot.svc.internal/v2/quay"
   "registry.k8s.io":
     endpoint:
-      - "http://192.168.5.103:20000/v2/k8s"
-  "192.168.5.103:20000":
+      - "http://zot.svc.internal/v2/k8s"
+  "zot.svc.internal":
     endpoint:
-      - "http://192.168.5.103:20000/v2/"
+      - "http://zot.svc.internal/v2/"
 configs:
-  "192.168.5.103:20000":
+  "zot.svc.internal":
     tls:
       insecure_skip_verify: true
 EOF

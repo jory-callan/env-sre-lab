@@ -9,7 +9,8 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 
-ENVS="shared dev staging prod"
+# ENVS="shared dev staging prod"
+ENVS="shared prod"
 env_name="${1:-}"
 cmd_name="${2:-}"
 
