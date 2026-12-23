@@ -1,0 +1,19 @@
+# 由 ansible/lb/install.yml 管理, 幂等
+# 策略：每天轮转，保留 30 份，单文件上限 32M（30 × 32M ≈ 1G 总量上限）
+# 日流量小于 32M 时即为 30 天保留；超过则宁可少保留几天也不让总量突破 1G。
+/var/log/haproxy/*.log {
+    # 目录属 syslog 组可写，logrotate 需要显式声明以谁的身份操作
+    su syslog adm
+    daily
+    maxsize 32M
+    rotate 30
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 0640 syslog adm
+    sharedscripts
+    postrotate
+        systemctl reload rsyslog >/dev/null 2>&1 || true
+    endscript
+}

@@ -29,9 +29,19 @@ prod    140  192.168.5.40  2C8G60G   单节点 k3s Ready
 vm-lb (VMID100, 1C1G)
 IP: 192.168.5.250 + VIP 251-254
 .250: *.svc.internal 的 TLS 入口 (*.svc.internal 证书见 provisioning/pki/03-issue-svc-wildcard.sh)
-.251-254: HAProxy L4 透传 + PROXY Protocol v2, 每 VIP 对应一环境, 后端 <env>-master:30080/30443
-stats: 127.0.0.1:8404
-配置: ansible/lb/files/haproxy.cfg, 部署 ansible/lb/install.yml, VIP 由 netplan 60-lb-vips.yaml 绑定
+.251-254: 集群 HTTP(S) 入口, L4 透传 + PROXY Protocol v2 -> <env>-master:30080/30443
+.251: 远控服务 L4 全部走 nginx stream(TCP+UDP) -> shared 192.168.5.10 的 hostNetwork 端口
+HAProxy: 3.2 LTS (ppa:vbernat/haproxy-3.2), 配置 files/haproxy/{haproxy.cfg,conf.d/*.cfg}, stats 127.0.0.1:8404
+nginx: 1.24 + 全套动态模块, 配置 files/nginx/{nginx.conf,conf.d,stream.d,snippets}
+日志: /var/log/haproxy (rsyslog local0) + /var/log/nginx, logrotate daily/maxsize 32M/rotate 30
+配置: ansible/lb/install.yml, VIP 由 netplan files/lb-vips.yaml 绑定
+
+远控服务 (shared 集群)
+airhand   app-airhand   0.5.7     UDP 4433,      airhand.shared.internal:4433
+rustdesk  app-rustdesk  1.1.16    TCP 21115-21119 + UDP 21116, rustdesk.shared.internal
+crossdesk app-crossdesk v1.1.59   TCP 9099 + TCP/UDP 3478 + UDP 50000-50100, crossdesk.shared.internal:9099
+全部 hostNetwork + 单副本 Recreate + local-path PVC; 使用说明: gitops-apps/docs/remote-desktop.md
+跨域入口: *.shared.internal -> 192.168.5.251, 不经过 Envoy Gateway (非 HTTP 协议)
 
 vm-svc (VMID150, 2C4G/100G, 192.168.5.9)
 Docker + Compose, svc.internal 域名的实际服务都在这台
@@ -45,12 +55,13 @@ VM SSH (lb/svc/k3s): root / root
 Gitea: admin / admin123 (首次由 gitea-bootstrap.sh 写入 gitea/.env; SSH 端口 2222)
 zot: admin/admin, 匿名可读写，已经配置了 docker ghcr gcr mcr k8s 的镜像源
 ArgoCD: admin / admin123
+CrossDesk 后台: admin / Admin123 (https://crossdesk.shared.internal:9099/admin)
 
 操作约束 (仓库是唯一事实源, 修改必须落代码)
-禁止直接 ssh 进服务器改配置;
-禁止手工 kubectl apply/helm/docker 绕过 GitOps 长期生效
+应急手工操作是被允许的，但是必须及时回写到对应代码, 否则视为未修复
+禁止无理由直接 ssh 进服务器改配置，允许应急手工操作
+禁止无理由手工 kubectl apply/helm/docker 绕过 GitOps 长期生效
 PVE 虚拟机增删改 -> terraform/ (先 plan 再 apply, -parallelism=1)
 宿主机/OS/k3s/LB/Docker 变更 -> ansible/ 对应 playbook
 PVE 模板变更 -> pve-template/ (只改 first.sh/update.sh/baseline.sh, 然后重建模板)
-应急手工操作必须当天回写到对应代码, 否则视为未修复
 docs/踩坑笔记.txt 只记环境无关的正确动作 (现象→动作→why), 发现新坑才更新, 不记状态与架构; 状态只更新本文件

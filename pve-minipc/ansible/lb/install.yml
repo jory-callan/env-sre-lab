@@ -5,7 +5,7 @@
 # 前置: LB 管理 IP 251 由 cloud-init 开机前确定, 可 SSH (见 terraform)
 # .250 = *.svc.internal L7 TLS 终结; .251-254 = 各环境 L4 透传
 # =============================================================================
-- name: LB baseline + VIP + HAProxy
+- name: LB baseline + VIP + HAProxy + nginx stream (L4)
   hosts: lb
   gather_facts: false
   become: true
@@ -48,19 +48,11 @@
         reload: true
 
     # ---------------------- VIP 251-254 ----------------------
-    - name: Detect primary interface (default route)
-      shell: ip route show default | awk '/default/{print $5; exit}'
-      register: iface_probe
-      changed_when: false
-      failed_when: iface_probe.stdout | trim == ''
-
-    - name: Deploy VIP netplan (250-254, idempotent)
-      template:
-        src: templates/lb-vips.yaml.j2
+    - name: Deploy VIP netplan (250-254, static, idempotent)
+      copy:
+        src: files/lb-vips.yaml
         dest: /etc/netplan/60-lb-vips.yaml
         mode: '0600'
-      vars:
-        primary_iface: "{{ iface_probe.stdout | trim }}"
       register: vip_cfg
 
     - name: Apply netplan when VIP config changed
@@ -93,29 +85,106 @@
         owner: root
         group: root
         mode: '0600'
-      register: svc_cert_deploy
       no_log: true
 
-    # ---------------------- HAProxy ----------------------
-    - name: Install HAProxy
+    # ---------------------- HAProxy 3.2 LTS ----------------------
+    # Ubuntu 24.04 自带 2.8；用 vbernat 官方 PPA 升到 3.2 LTS（只跟随 3.2.x 小版本更新）
+    - name: Install software-properties-common for PPA
       apt:
-        name: haproxy
+        name: software-properties-common
         state: present
         update_cache: true
 
-    - name: Deploy haproxy.cfg
+    - name: Add HAProxy 3.2 LTS PPA
+      apt_repository:
+        repo: ppa:vbernat/haproxy-3.2
+        state: present
+        update_cache: true
+
+    - name: Install HAProxy 3.2 LTS
+      apt:
+        name: haproxy
+        state: latest
+        update_cache: true
+      register: haproxy_pkg
+
+    - name: Ensure HAProxy config directories
+      file:
+        path: "{{ item }}"
+        state: directory
+        mode: '0755'
+      loop:
+        - /etc/haproxy/conf.d
+
+    # 整棵配置树下发：haproxy.cfg（global/defaults） + conf.d/*.cfg（按业务面分片）
+    # 不用 backup：haproxy 加载整个目录，备份文件会被当成配置解析
+    - name: Deploy HAProxy config tree
       copy:
-        src: files/haproxy.cfg
-        dest: /etc/haproxy/haproxy.cfg
+        src: files/haproxy/
+        dest: /etc/haproxy/
         mode: '0644'
-        backup: true
+        backup: false
       register: haproxy_cfg
 
+    # 仓库为唯一事实源：删除 dest 中已不在仓库里的旧分片
+    - name: Find deployed HAProxy fragments
+      find:
+        paths: /etc/haproxy/conf.d
+        patterns: '*.cfg'
+      register: haproxy_deployed
+
+    - name: Remove HAProxy fragments not present in repo
+      file:
+        path: "{{ item.path }}"
+        state: absent
+      loop: >-
+        {{ haproxy_deployed.files
+           | rejectattr('path', 'in',
+               query('fileglob', playbook_dir + '/files/haproxy/conf.d/*.cfg')
+               | map('regex_replace', '^.*/files/haproxy/conf.d/', '/etc/haproxy/conf.d/')
+               | list)
+           | list }}
+      loop_control:
+        label: "{{ item.path }}"
+      when: haproxy_deployed.files | length > 0
+
+    # conf.d 通过 systemd 的 CONFIG 以“额外配置目录”传给 haproxy（-f dir）
+    - name: Ensure HAProxy systemd drop-in directory
+      file:
+        path: /etc/systemd/system/haproxy.service.d
+        state: directory
+        mode: '0755'
+
+    # 3.2 的 -f 只接受一个路径，多个配置文件必须重复 -f；
+    # 因此覆盖 ExecStart/ExecReload，显式两次 -f（主配置 + 分片目录）。
+    - name: Load /etc/haproxy/conf.d as extra config directory
+      copy:
+        dest: /etc/systemd/system/haproxy.service.d/config.conf
+        mode: '0644'
+        content: |
+          [Service]
+          ExecStart=
+          ExecStart=/usr/sbin/haproxy -Ws -f /etc/haproxy/haproxy.cfg -f /etc/haproxy/conf.d -p /run/haproxy.pid -S /run/haproxy-master.sock
+          ExecReload=
+          ExecReload=/usr/sbin/haproxy -Ws -c -f /etc/haproxy/haproxy.cfg -f /etc/haproxy/conf.d -S /run/haproxy-master.sock
+      register: haproxy_unit_cfg
+
+    - name: Reload systemd when HAProxy drop-in changed
+      systemd:
+        daemon_reload: true
+      when: haproxy_unit_cfg.changed
+
     - name: Validate haproxy config
-      command: haproxy -c -f /etc/haproxy/haproxy.cfg
+      command: haproxy -c -f /etc/haproxy/haproxy.cfg -f /etc/haproxy/conf.d
       register: haproxy_check
       changed_when: false
       failed_when: haproxy_check.rc != 0
+
+    - name: Verify HAProxy version is 3.2.x
+      shell: haproxy -v | head -1 | awk '{print $3}'
+      register: haproxy_version
+      changed_when: false
+      failed_when: not haproxy_version.stdout.startswith('3.2.')
 
     - name: Enable and start HAProxy
       systemd:
@@ -123,11 +192,237 @@
         enabled: true
         state: started
 
-    - name: Reload HAProxy only if config or cert changed
+    - name: Restart HAProxy when package, config or unit changed
       systemd:
         name: haproxy
+        state: restarted
+      when: haproxy_pkg.changed or haproxy_cfg.changed or haproxy_unit_cfg.changed
+
+    # reload 放到 nginx 之后：首次迁移时 9099/21116 等 TCP 端口还由旧 nginx 配置占用，
+    # 先 reload HAProxy 会 bind 失败并静默保留旧进程。
+
+    # ---------------------- nginx stream (UDP 透传) ----------------------
+    # 职责边界: HAProxy 负责 80/443 与远控服务的 TCP；nginx 只负责远控服务的 UDP。
+    - name: Install nginx with full runtime modules
+      apt:
+        name:
+          - nginx-full
+          - libnginx-mod-http-auth-pam
+          - libnginx-mod-http-brotli-filter
+          - libnginx-mod-http-brotli-static
+          - libnginx-mod-http-cache-purge
+          - libnginx-mod-http-dav-ext
+          - libnginx-mod-http-echo
+          - libnginx-mod-http-fancyindex
+          - libnginx-mod-http-geoip2
+          - libnginx-mod-http-headers-more-filter
+          - libnginx-mod-http-image-filter
+          - libnginx-mod-http-js
+          - libnginx-mod-http-lua
+          - libnginx-mod-http-memc
+          - libnginx-mod-http-modsecurity
+          - libnginx-mod-http-ndk
+          - libnginx-mod-http-perl
+          - libnginx-mod-http-set-misc
+          - libnginx-mod-http-srcache-filter
+          - libnginx-mod-http-subs-filter
+          - libnginx-mod-http-uploadprogress
+          - libnginx-mod-http-upstream-fair
+          - libnginx-mod-http-xslt-filter
+          - libnginx-mod-mail
+          - libnginx-mod-nchan
+          - libnginx-mod-rtmp
+          - libnginx-mod-stream
+          - libnginx-mod-stream-geoip2
+          - libnginx-mod-stream-js
+        state: present
+        update_cache: true
+
+    - name: Tune UDP socket buffers for QUIC/TURN relay
+      sysctl:
+        name: "{{ item.name }}"
+        value: "{{ item.value }}"
+        sysctl_file: /etc/sysctl.d/90-l4-proxy.conf
+        sysctl_set: true
+        state: present
+        reload: true
+      loop:
+        - { name: net.core.rmem_max, value: "8388608" }
+        - { name: net.core.wmem_max, value: "8388608" }
+
+    # 目录约定：http -> conf.d，stream -> stream.d，server 级安全片段 -> snippets
+    - name: Ensure nginx config directories
+      file:
+        path: "{{ item }}"
+        state: directory
+        mode: '0755'
+      loop:
+        - /etc/nginx/conf.d
+        - /etc/nginx/stream.d
+        - /etc/nginx/snippets
+
+    # 80/443 归 HAProxy；默认站点会抢 0.0.0.0:80 导致 nginx 起不来
+    - name: Drop nginx default http site
+      file:
+        path: /etc/nginx/sites-enabled/default
+        state: absent
+
+    # 整份下发 nginx.conf，worker/fd/模块/include 全部显式声明，不用 lineinfile 拼装
+    - name: Deploy nginx main config
+      copy:
+        src: files/nginx/nginx.conf
+        dest: /etc/nginx/nginx.conf
+        mode: '0644'
+        backup: false
+      register: nginx_main_cfg
+
+    # http 级安全基线（add_header/server_tokens，http 上下文）
+    - name: Deploy nginx http security baseline
+      copy:
+        src: files/nginx/conf.d/00-security.conf
+        dest: /etc/nginx/conf.d/00-security.conf
+        mode: '0644'
+        backup: false
+      register: nginx_security_cfg
+
+    # server 级安全片段：放 snippets 不自动 include，避免 location 出现在 http 上下文
+    - name: Deploy nginx server security snippet
+      copy:
+        src: files/nginx/snippets/00-security-locations.conf
+        dest: /etc/nginx/snippets/00-security-locations.conf
+        mode: '0644'
+        backup: false
+      register: nginx_snippet_cfg
+
+    # 远控服务分片：一个服务一个文件（airhand/rustdesk/crossdesk），TCP+UDP 都归 nginx
+    - name: Deploy nginx stream service fragments
+      copy:
+        src: files/nginx/stream.d/
+        dest: /etc/nginx/stream.d/
+        mode: '0644'
+      register: nginx_stream_cfg
+
+    - name: Find deployed nginx stream fragments
+      find:
+        paths: /etc/nginx/stream.d
+        patterns: '*.conf'
+      register: nginx_stream_deployed
+
+    - name: Remove nginx stream fragments not present in repo
+      file:
+        path: "{{ item.path }}"
+        state: absent
+      loop: >-
+        {{ nginx_stream_deployed.files
+           | rejectattr('path', 'in',
+               query('fileglob', playbook_dir + '/files/nginx/stream.d/*.conf')
+               | map('regex_replace', '^.*/files/nginx/stream.d/', '/etc/nginx/stream.d/')
+               | list)
+           | list }}
+      loop_control:
+        label: "{{ item.path }}"
+      when: nginx_stream_deployed.files | length > 0
+
+    - name: Ensure nginx systemd drop-in directory
+      file:
+        path: /etc/systemd/system/nginx.service.d
+        state: directory
+        mode: '0755'
+
+    - name: Raise nginx file descriptor limit
+      copy:
+        dest: /etc/systemd/system/nginx.service.d/limits.conf
+        mode: '0644'
+        content: |
+          [Service]
+          LimitNOFILE=65535
+      register: nginx_unit_cfg
+
+    - name: Reload systemd when nginx unit changed
+      systemd:
+        daemon_reload: true
+      when: nginx_unit_cfg.changed
+
+    - name: Validate nginx config
+      command: nginx -t
+      changed_when: false
+
+    - name: Enable nginx
+      systemd:
+        name: nginx
+        enabled: true
+        state: started
+
+    - name: Restart nginx when main config, unit or module set changed
+      systemd:
+        name: nginx
+        state: restarted
+      when: nginx_main_cfg.changed or nginx_unit_cfg.changed
+
+    - name: Reload nginx when only site/stream config changed
+      systemd:
+        name: nginx
         state: reloaded
-      when: (haproxy_cfg.changed or svc_cert_deploy.changed) and not haproxy_check.failed
+      when:
+        - nginx_security_cfg.changed or nginx_snippet_cfg.changed or nginx_stream_cfg.changed
+        - not (nginx_main_cfg.changed or nginx_unit_cfg.changed)
+
+    # 旧的中转任务已上移；此处不再重复 reload HAProxy。
+
+    # ---------------------- 日志轮转（rsyslog + logrotate 原生） ----------------------
+    # HAProxy 日志走 syslog local0，由 rsyslog 单独落文件；nginx 直接写文件。
+    # 轮转策略：每天检查、单文件 maxsize 1G、保留 30 份、压缩。
+    - name: Install rsyslog and logrotate
+      apt:
+        name:
+          - rsyslog
+          - logrotate
+        state: present
+        update_cache: true
+
+    - name: Ensure HAProxy log directory
+      file:
+        path: /var/log/haproxy
+        state: directory
+        owner: root
+        group: syslog
+        mode: '0775'
+
+    - name: Deploy rsyslog rule for HAProxy
+      copy:
+        src: files/rsyslog/49-haproxy.conf
+        dest: /etc/rsyslog.d/49-haproxy.conf
+        mode: '0644'
+        backup: false
+      register: rsyslog_haproxy_cfg
+
+    - name: Restart rsyslog when HAProxy rule changed
+      systemd:
+        name: rsyslog
+        state: restarted
+      when: rsyslog_haproxy_cfg.changed
+
+    - name: Deploy logrotate configs
+      copy:
+        src: "files/logrotate/{{ item }}"
+        dest: "/etc/logrotate.d/{{ item }}"
+        mode: '0644'
+      loop:
+        - haproxy
+        - nginx
+
+    - name: Validate logrotate configs
+      command: "logrotate -d /etc/logrotate.d/{{ item }}"
+      loop:
+        - haproxy
+        - nginx
+      changed_when: false
+
+    - name: Ensure logrotate timer enabled
+      systemd:
+        name: logrotate.timer
+        enabled: true
+        state: started
 
     # ---------------------- 验证 ----------------------
     - name: Verify HAProxy is active
@@ -136,10 +431,38 @@
       changed_when: false
       failed_when: haproxy_active.stdout != 'active'
 
+    - name: Verify nginx is active
+      command: systemctl is-active nginx
+      register: nginx_active
+      changed_when: false
+      failed_when: nginx_active.stdout != 'active'
+
+    - name: Verify L4 listeners are bound (all remote-desktop L4 on nginx)
+      shell: |
+        fail=0
+        for port in 4433 21116 3478 50000 50100; do
+          ss -lnu | grep -q ":${port} " || { echo "MISSING nginx ${port}/udp"; fail=1; }
+        done
+        for port in 21115 21116 21117 21118 21119 9099 3478; do
+          ss -lnt | grep -q ":${port} " || { echo "MISSING nginx ${port}/tcp"; fail=1; }
+        done
+        for port in 80 443; do
+          ss -lnt | grep -q "192.168.5.251:${port} " || { echo "MISSING haproxy ${port}/tcp"; fail=1; }
+        done
+        [ "$fail" -eq 0 ] && echo "L4 listeners ok (nginx tcp+udp / haproxy http)"
+        exit "$fail"
+      register: l4_verify
+      changed_when: false
+      failed_when: l4_verify.rc != 0
+
     - name: Report
       debug:
         msg:
           - "VIP: {{ vip_verify.stdout | trim }}"
-          - "haproxy: {{ haproxy_active.stdout }}"
+          - "haproxy: {{ haproxy_active.stdout }} {{ haproxy_version.stdout }}"
+          - "nginx: {{ nginx_active.stdout }}"
+          - "{{ l4_verify.stdout | trim }}"
           - "svc.internal L7 on .250: 80/443 -> vm-svc 192.168.5.9 (zot 5000 / gitea 3000)"
-          - "L4 backends are k3s masters (10/20/30/40), expected down until k3s installed"
+          - "nginx (L4, TCP+UDP) on .251: airhand 4433/udp; rustdesk 21115-21119/tcp + 21116/udp; crossdesk 9099/tcp + 3478/tcp+udp + 50000-50100/udp"
+          - "haproxy: .250 svc.internal L7 (80/443/2222), .251-254 集群 HTTP(S) 入口 (80/443, PROXY v2)"
+          - "logs: /var/log/haproxy/*.log (rsyslog local0) + /var/log/nginx/*.log, daily/maxsize 32M/rotate 30/compress (≈1G 总量)"

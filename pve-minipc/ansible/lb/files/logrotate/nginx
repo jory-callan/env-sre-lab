@@ -1,0 +1,20 @@
+# 由 ansible/lb/install.yml 管理, 幂等
+# 策略：每天轮转，保留 30 份，单文件上限 32M（30 × 32M ≈ 1G 总量上限）
+# 日流量小于 32M 时即为 30 天保留；超过则宁可少保留几天也不让总量突破 1G。
+# 覆盖 access.log / error.log / stream-l4.log；轮转后给 master 发 USR1 重新打开文件
+/var/log/nginx/*.log {
+    daily
+    maxsize 32M
+    rotate 30
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 0640 www-data adm
+    sharedscripts
+    postrotate
+        if [ -f /run/nginx.pid ]; then
+            kill -USR1 "$(cat /run/nginx.pid)"
+        fi
+    endscript
+}
