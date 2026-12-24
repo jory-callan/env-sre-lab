@@ -39,7 +39,6 @@ nginx: 1.24 + 全套动态模块, 配置 files/nginx/{nginx.conf,conf.d,stream.d
 远控服务 (shared 集群)
 airhand   app-airhand   0.5.7     UDP 4433,      airhand.shared.internal:4433
 rustdesk  app-rustdesk  1.1.16    TCP 21115-21119 + UDP 21116, rustdesk.shared.internal
-crossdesk app-crossdesk v1.1.59   TCP 9099 + TCP/UDP 3478 + UDP 50000-50100, crossdesk.shared.internal:9099
 全部 hostNetwork + 单副本 Recreate + local-path PVC; 使用说明: gitops-apps/docs/remote-desktop.md
 跨域入口: *.shared.internal -> 192.168.5.251, 不经过 Envoy Gateway (非 HTTP 协议)
 
@@ -55,7 +54,6 @@ VM SSH (lb/svc/k3s): root / root
 Gitea: admin / admin123 (首次由 gitea-bootstrap.sh 写入 gitea/.env; SSH 端口 2222)
 zot: admin/admin, 匿名可读写，已经配置了 docker ghcr gcr mcr k8s 的镜像源
 ArgoCD: admin / admin123
-CrossDesk 后台: admin / Admin123 (https://crossdesk.shared.internal:9099/admin)
 
 操作约束 (仓库是唯一事实源, 修改必须落代码)
 应急手工操作是被允许的，但是必须及时回写到对应代码, 否则视为未修复

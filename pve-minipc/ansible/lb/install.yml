@@ -440,10 +440,10 @@
     - name: Verify L4 listeners are bound (all remote-desktop L4 on nginx)
       shell: |
         fail=0
-        for port in 4433 21116 3478 50000 50100; do
+        for port in 4433 21116; do
           ss -lnu | grep -q ":${port} " || { echo "MISSING nginx ${port}/udp"; fail=1; }
         done
-        for port in 21115 21116 21117 21118 21119 9099 3478; do
+        for port in 21115 21116 21117 21118 21119; do
           ss -lnt | grep -q ":${port} " || { echo "MISSING nginx ${port}/tcp"; fail=1; }
         done
         for port in 80 443; do
@@ -463,6 +463,6 @@
           - "nginx: {{ nginx_active.stdout }}"
           - "{{ l4_verify.stdout | trim }}"
           - "svc.internal L7 on .250: 80/443 -> vm-svc 192.168.5.9 (zot 5000 / gitea 3000)"
-          - "nginx (L4, TCP+UDP) on .251: airhand 4433/udp; rustdesk 21115-21119/tcp + 21116/udp; crossdesk 9099/tcp + 3478/tcp+udp + 50000-50100/udp"
+          - "nginx (L4, TCP+UDP) on .251: airhand 4433/udp; rustdesk 21115-21119/tcp + 21116/udp"
           - "haproxy: .250 svc.internal L7 (80/443/2222), .251-254 集群 HTTP(S) 入口 (80/443, PROXY v2)"
           - "logs: /var/log/haproxy/*.log (rsyslog local0) + /var/log/nginx/*.log, daily/maxsize 32M/rotate 30/compress (≈1G 总量)"
