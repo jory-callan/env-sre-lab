@@ -37,7 +37,8 @@ nginx: 1.24 + 全套动态模块, 配置 files/nginx/{nginx.conf,conf.d,stream.d
 配置: ansible/lb/install.yml, VIP 由 netplan files/lb-vips.yaml 绑定
 
 远控服务 (shared 集群)
-airhand   app-airhand   0.5.7     UDP 4433,      airhand.shared.internal:4433
+airhand   app-airhand   0.5.8     UDP 4433,      airhand.shared.internal:4433
+airhand-web app-airhand-web 0.5.8  TCP 8080 -> https://airhand.shared.internal (admin/Admin123)
 rustdesk  app-rustdesk  1.1.16    TCP 21115-21119 + UDP 21116, rustdesk.shared.internal
 全部 hostNetwork + 单副本 Recreate + local-path PVC; 使用说明: gitops-apps/docs/remote-desktop.md
 跨域入口: *.shared.internal -> 192.168.5.251, 不经过 Envoy Gateway (非 HTTP 协议)
