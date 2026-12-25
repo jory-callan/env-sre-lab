@@ -64,3 +64,6 @@ PVE 虚拟机增删改 -> terraform/ (先 plan 再 apply, -parallelism=1)
 宿主机/OS/k3s/LB/Docker 变更 -> ansible/ 对应 playbook
 PVE 模板变更 -> pve-template/ (只改 first.sh/update.sh/baseline.sh, 然后重建模板)
 docs/踩坑笔记.txt 只记环境无关的正确动作 (现象→动作→why), 发现新坑才更新, 不记状态与架构; 状态只更新本文件
+
+网络状态
+国内网络无法稳定访问 github docker 等资源，对于 github 可以通过 https://gh-proxy.org/原始链接 镜像源方式访问相关资源
